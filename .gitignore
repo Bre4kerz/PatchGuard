@@ -1,0 +1,14 @@
+# Runtime data (inventory, plans, packages, state, logs, reports)
+Data/*
+!Data/.gitkeep
+Reports/*
+!Reports/.gitkeep
+Logs/*
+!Logs/.gitkeep
+Plans/
+Packages/
+servers.txt
+estado.json
+trabajo.json
+install.log
+backup_plan_*.csv

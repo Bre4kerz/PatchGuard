@@ -1,0 +1,58 @@
+{
+  "Cliente": "Client",
+  "Excluir": [],
+  "SoloServidores": true,
+  "MesesMSRC": 6,
+  "TimeoutPuertoMs": 1500,
+  "Proxy": "",
+  "Instalacion": {
+    "Anillos": {
+      "1": [],
+      "2": [],
+      "3": []
+    },
+    "Origen": "Server",
+    "EspacioMinimoGB": 10,
+    "TimeoutArranqueSeg": 120,
+    "TimeoutInstalacionMin": 90,
+    "Auto": {
+      "CantidadPiloto": 3,
+      "Pilotos": [],
+      "Excluir": [],
+      "AnilloSinRol": "2",
+      "AnilloWeb": "3"
+    },
+    "Paquetes": {
+      "CatalogoUrl": "https://www.catalog.update.microsoft.com",
+      "TotalMin": 90,
+      "SinDatosSeg": 90,
+      "Reintentos": 2,
+      "ConsultaSeg": 40
+    }
+  },
+  "UmbralCU_SQL": {
+    "13": 5000,
+    "14": 3000,
+    "15": 4000,
+    "16": 4000,
+    "17": 4000
+  },
+  "Correo": {
+    "Habilitado": false,
+    "Servidor": "",
+    "Puerto": 25,
+    "De": "",
+    "Para": []
+  },
+  "Interfaz": {
+    "Estilo": "8bit",
+    "Sonido": false,
+    "Tema": "Green"
+  },
+  "Descarga": {
+    "CacheHoras": 24,
+    "SinDatosSeg": 60,
+    "TotalMin": 15,
+    "Reintentos": 2
+  }
+}

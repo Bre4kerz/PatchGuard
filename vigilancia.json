@@ -1,0 +1,373 @@
+[
+  {
+    "CVE": "CVE-2026-56155",
+    "Mes": "Jul",
+    "Componente": "AD FS",
+    "Impacto": "EoP",
+    "CVSS": null,
+    "Prioridad": "Maximum",
+    "Tipo": "Windows",
+    "Roles": [
+      "AD FS"
+    ],
+    "Nota": "Exploited. On-premises AD FS"
+  },
+  {
+    "CVE": "CVE-2026-58644",
+    "Mes": "Jul",
+    "Componente": "SharePoint Server",
+    "Impacto": "RCE",
+    "CVSS": null,
+    "Prioridad": "Maximum",
+    "Tipo": "SharePoint",
+    "Roles": [
+      "SharePoint"
+    ],
+    "Nota": "Exploited"
+  },
+  {
+    "CVE": "CVE-2026-56164",
+    "Mes": "Jul",
+    "Componente": "SharePoint Server",
+    "Impacto": "EoP",
+    "CVSS": null,
+    "Prioridad": "Maximum",
+    "Tipo": "SharePoint",
+    "Roles": [
+      "SharePoint"
+    ],
+    "Nota": "Exploited"
+  },
+  {
+    "CVE": "CVE-2026-68820",
+    "Mes": "Aug",
+    "Componente": "Ancillary Function Driver (afd.sys)",
+    "Impacto": "EoP a SYSTEM",
+    "CVSS": 7.8,
+    "Prioridad": "Maximum",
+    "Tipo": "Windows",
+    "Roles": [
+      "All"
+    ],
+    "Builds": [
+      "9200",
+      "9600",
+      "14393",
+      "17763",
+      "20348",
+      "26100"
+    ],
+    "Nota": "Exploited. CISA KEV. Server 2012 to 2025"
+  },
+  {
+    "CVE": "CVE-2026-85880",
+    "Mes": "Sep",
+    "Componente": "Windows ALPC",
+    "Impacto": "EoP a SYSTEM",
+    "CVSS": 7.8,
+    "Prioridad": "Maximum",
+    "Tipo": "Windows",
+    "Roles": [
+      "All"
+    ],
+    "Builds": [
+      "9200",
+      "9600",
+      "14393",
+      "17763",
+      "20348"
+    ],
+    "Nota": "Exploited. CISA KEV. Server 2012 to 2022"
+  },
+  {
+    "CVE": "CVE-2026-81963",
+    "Mes": "Sep",
+    "Componente": "Windows Update Stack",
+    "Impacto": "EoP a SYSTEM",
+    "CVSS": 7.8,
+    "Prioridad": "Maximum",
+    "Tipo": "Windows",
+    "Roles": [
+      "All"
+    ],
+    "Builds": [
+      "26100"
+    ],
+    "Nota": "Exploited. CISA KEV. Server 2025 only"
+  },
+  {
+    "CVE": "CVE-2026-96951",
+    "Mes": "Oct",
+    "Componente": "Windows Shell (bypass Mark of the Web)",
+    "Impacto": "Bypass SmartScreen",
+    "CVSS": 8.8,
+    "Prioridad": "Maximum",
+    "Tipo": "Windows",
+    "Roles": [
+      "All"
+    ],
+    "Nota": "Exploited. Client and server"
+  },
+  {
+    "CVE": "CVE-2026-145693",
+    "Mes": "Dec",
+    "Componente": "Exchange Server",
+    "Impacto": "Spoofing",
+    "CVSS": 9.3,
+    "Prioridad": "Maximum",
+    "Tipo": "Exchange",
+    "Roles": [
+      "Exchange"
+    ],
+    "Nota": "Exploited. Exchange SE RTM"
+  },
+  {
+    "CVE": "CVE-2026-142748",
+    "Mes": "Dec",
+    "Componente": "NemesIIS: .NET Framework / ASP.NET on IIS",
+    "Impacto": "RCE sin autenticar",
+    "CVSS": 9.8,
+    "Prioridad": "Maximum",
+    "Tipo": "DotNet",
+    "Roles": [
+      "ASP.NET"
+    ],
+    "Builds": [
+      "9200",
+      "9600",
+      "14393",
+      "17763",
+      "20348",
+      "26100"
+    ],
+    "Nota": "Exploited, used in ransomware. No fix for 2012 and 2012 R2"
+  },
+  {
+    "CVE": "CVE-2026-105519",
+    "Mes": "Dec",
+    "Componente": "IIS (Forms Auth + restrictions)",
+    "Impacto": "RCE",
+    "CVSS": 8.1,
+    "Prioridad": "Maximum",
+    "Tipo": "Windows",
+    "Roles": [
+      "IIS"
+    ],
+    "Builds": [
+      "14393",
+      "17763",
+      "20348",
+      "26100"
+    ],
+    "Nota": "Exploited. Out-of-band Dec 10. Server 2016 to 2025"
+  },
+  {
+    "CVE": "CVE-2026-69590",
+    "Mes": "Sep",
+    "Componente": "RRAS",
+    "Impacto": "RCE sin autenticar",
+    "CVSS": 9.8,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "RRAS"
+    ],
+    "Nota": "Disable the service if it is not used"
+  },
+  {
+    "CVE": "CVE-2026-55007",
+    "Mes": "Sep",
+    "Componente": "Exchange Server",
+    "Impacto": "RCE (adjunto Visio)",
+    "CVSS": null,
+    "Prioridad": "Critical",
+    "Tipo": "Exchange",
+    "Roles": [
+      "Exchange"
+    ],
+    "Nota": "CVSS 8.x according to the list. No Preview Pane"
+  },
+  {
+    "CVE": "CVE-2026-70571",
+    "Mes": "Oct",
+    "Componente": "Exchange Server",
+    "Impacto": "RCE",
+    "CVSS": 8.1,
+    "Prioridad": "Critical",
+    "Tipo": "Exchange",
+    "Roles": [
+      "Exchange"
+    ]
+  },
+  {
+    "CVE": "CVE-2026-70229",
+    "Mes": "Oct",
+    "Componente": "Active Directory Domain Services",
+    "Impacto": "RCE",
+    "CVSS": 8.1,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "DC"
+    ]
+  },
+  {
+    "CVE": "CVE-2026-118146",
+    "Mes": "Nov",
+    "Componente": "Active Directory Domain Services",
+    "Impacto": "RCE en red, bajos privilegios",
+    "CVSS": 8.8,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "DC"
+    ]
+  },
+  {
+    "CVE": "CVE-2026-119958",
+    "Mes": "Nov",
+    "Componente": "LDAP",
+    "Impacto": "RCE",
+    "CVSS": 9.8,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "DC"
+    ],
+    "Nota": "Puts domain controllers at risk"
+  },
+  {
+    "CVE": "CVE-2026-116928",
+    "Mes": "Nov",
+    "Componente": "Windows Search (via Exchange)",
+    "Impacto": "RCE sin credenciales",
+    "CVSS": 9.8,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "Exchange"
+    ],
+    "Nota": "Assigned to Exchange servers according to the list"
+  },
+  {
+    "CVE": "CVE-2026-88243",
+    "Mes": "Nov",
+    "Componente": "DNS Server",
+    "Impacto": "RCE",
+    "CVSS": 9.8,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "DNS"
+    ]
+  },
+  {
+    "CVE": "CVE-2026-88218",
+    "Mes": "Nov",
+    "Componente": "Kerberos",
+    "Impacto": "RCE",
+    "CVSS": 9.8,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "DC"
+    ],
+    "Nota": "Authentication service"
+  },
+  {
+    "CVE": "CVE-2026-88234",
+    "Mes": "Nov",
+    "Componente": "iSCSI",
+    "Impacto": "RCE",
+    "CVSS": 9.8,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "iSCSI"
+    ]
+  },
+  {
+    "CVE": "CVE-2026-118207",
+    "Mes": "Nov",
+    "Componente": "Exchange Server",
+    "Impacto": "RCE",
+    "CVSS": 8.8,
+    "Prioridad": "Critical",
+    "Tipo": "Exchange",
+    "Roles": [
+      "Exchange"
+    ],
+    "Nota": "Exchange SE"
+  },
+  {
+    "CVE": "CVE-2026-145705",
+    "Mes": "Dec",
+    "Componente": "HTTP.sys (iis2bleed, HTTP/2 and HTTP/3)",
+    "Impacto": "Divulgacion de memoria, encadena RCE",
+    "CVSS": 7.5,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "IIS"
+    ],
+    "Nota": "Leaks web.config and machineKey. It can take the server down"
+  },
+  {
+    "CVE": "CVE-2026-125570",
+    "Mes": "Dec",
+    "Componente": "OpenSSH for Windows",
+    "Impacto": "RCE",
+    "CVSS": 9.8,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "OpenSSH"
+    ],
+    "Builds": [
+      "17763"
+    ],
+    "Nota": "Server 2019"
+  },
+  {
+    "CVE": "CVE-2026-132566",
+    "Mes": "Dec",
+    "Componente": "Kerberos",
+    "Impacto": "RCE",
+    "CVSS": 9.8,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "DC"
+    ],
+    "Builds": [
+      "14393"
+    ],
+    "Nota": "Server 2016"
+  },
+  {
+    "CVE": "CVE-2026-108398",
+    "Mes": "Oct",
+    "Componente": ".NET Framework",
+    "Impacto": "No indicado en la lista",
+    "CVSS": null,
+    "Prioridad": "Critical",
+    "Tipo": "DotNet",
+    "Roles": [
+      "All"
+    ],
+    "Nota": "Added from the other script (comment: Oct - .NET). Confirm role, builds and impact"
+  },
+  {
+    "CVE": "CVE-2026-122851",
+    "Mes": "Dec",
+    "Componente": "DNS Server",
+    "Impacto": "EoP",
+    "CVSS": null,
+    "Prioridad": "Critical",
+    "Tipo": "Windows",
+    "Roles": [
+      "DNS"
+    ],
+    "Nota": "Added from the other script (Dec - DNS EoP). Confirm impact and builds"
+  }
+]
