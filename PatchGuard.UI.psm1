@@ -203,7 +203,7 @@ function Show-PGLogo {
     }
 
     # Signature, aligned to the right edge of the logo.
-    $firma = 'By Bre4ker - v1.0'
+    $firma = 'By Bre4ker - v1.0.1'
     Write-Host (($sangria + (' ' * ($anchoLogo - $firma.Length))) + $firma) -ForegroundColor Magenta
 
     if ($Subtitulo) {

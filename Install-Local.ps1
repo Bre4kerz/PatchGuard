@@ -8,6 +8,16 @@
 #>
 $ErrorActionPreference = 'Stop'
 $carpeta    = $PSScriptRoot
+
+# A package is looked up in the job folder and in the fixed package folder of the server (..\_packages), where PatchGuard copies it.
+function Resolve-RutaPaquete {
+    param([string]$Rel)
+    $a = Join-Path $carpeta $Rel
+    if (Test-Path -LiteralPath $a) { return $a }
+    $b = Join-Path (Join-Path (Split-Path $carpeta -Parent) '_packages') (($Rel -split '[\\/]')[-1])
+    if (Test-Path -LiteralPath $b) { return $b }
+    $null
+}
 $rutaEstado = Join-Path $carpeta 'estado.json'
 $rutaLog    = Join-Path $carpeta 'install.log'
 $rutaWU     = Join-Path (Split-Path $carpeta -Parent) 'wu_original.json'
@@ -29,7 +39,7 @@ function Test-ReinicioPendiente {
     $r
 }
 
-function Test-InstaladorActivo { [bool](Get-Process wusa -ErrorAction SilentlyContinue) }
+function Test-InstaladorActivo { [bool](Get-Process wusa, dism -ErrorAction SilentlyContinue) }
 
 # Pauses automatic installation with the NoAutoUpdate policy (the WUA API keeps working).
 function Suspend-WU {
@@ -114,24 +124,166 @@ function Install-WUAUpdate {
     try { $hr = [int]$ir.GetUpdateResult(0).HResult } catch { }
     [pscustomobject]@{ Fase = 'Installation'; ResultCode = [int]$ir.ResultCode; HResult = $hr; Reinicio = [bool]$ir.RebootRequired }
 }
-# Installs a local package (.msu with wusa, .cab with dism). Runs as SYSTEM, so there is no remote session problem.
-# Returns the exit code. wusa does not report a percentage: estado.json is updated with the elapsed time.
+# Windows build of this server (registry: it does not depend on the application manifest).
+function Get-BuildSO { try { [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuildNumber } catch { 0 } }
+
+# Last bytes of a file that another process is still writing (the DISM output).
+function Read-ColaArchivo {
+    param([string]$Ruta, [int]$Bytes = 65536)
+    try {
+        $fs = [IO.File]::Open($Ruta, 'Open', 'Read', 'ReadWrite')
+        try {
+            $n = [int][math]::Min($fs.Length, $Bytes)
+            if ($n -le 0) { return '' }
+            [void]$fs.Seek(-$n, 'End')
+            $b = New-Object byte[] $n
+            $k = $fs.Read($b, 0, $n)
+            [Text.Encoding]::ASCII.GetString($b, 0, $k)
+        }
+        finally { $fs.Dispose() }
+    }
+    catch { '' }
+}
+
+# DISM prints "Processing 1 of 2 - Adding package ..." and then a bar "[====  42.0%  ====]" that it redraws with carriage returns.
+# Returns the step (Paso/Total, null if the text has no "Processing" line) and the percentage of the CURRENT step (Pct, -1 if there is none yet).
+# Only the percentages after the last "Processing" line count: the 100% of the previous step must not be taken as the new one's.
+function Get-ProgresoDism {
+    param([string]$Texto)
+    $r = @{ Paso = $null; Total = $null; Pct = -1.0 }
+    if (-not $Texto) { return $r }
+    $resto = $Texto
+    $m = [regex]::Matches($Texto, 'Processing (\d+) of (\d+)')
+    if ($m.Count) {
+        $u = $m[$m.Count - 1]
+        $r.Paso = [int]$u.Groups[1].Value
+        $r.Total = [math]::Max(1, [int]$u.Groups[2].Value)
+        $resto = $Texto.Substring($u.Index + $u.Length)
+        $r.Pct = 0.0
+    }
+    $p = [regex]::Matches($resto, '(\d{1,3}(?:\.\d+)?)%')
+    if ($p.Count) {
+        $v = [double]::Parse($p[$p.Count - 1].Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
+        if ($v -le 100) { $r.Pct = $v }
+    }
+    $r
+}
+
+# Overall percentage (0-99 while it is running) from the step and its percentage.
+function Get-PctGlobalDism {
+    param($Paso, $Total, [double]$Pct)
+    if ($Pct -lt 0) { return -1 }
+    if (-not $Total) { $Paso = 1; $Total = 1 }
+    [int][math]::Min(99, [math]::Floor((([int]$Paso - 1) * 100 + $Pct) / [int]$Total))
+}
+
+# Installs with DISM (.cab, or .msu on Server 2016 and later) and shows the REAL percentage in estado.json.
+# DISM writes to dism_out.txt in the job folder; the percentage is read from there every 3 seconds.
+# Returns the exit code, or $null if DISM could not even be started.
+function Install-PaqueteDism {
+    param([string[]]$Rutas)
+    $exe = Join-Path $env:windir 'System32\dism.exe'
+    $salida = Join-Path $carpeta 'dism_out.txt'
+    $errores = Join-Path $carpeta 'dism_err.txt'
+    foreach ($f in @($salida, $errores)) { try { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } catch { } }
+    $arg = '/Online /Add-Package ' + ((@($Rutas) | ForEach-Object { '/PackagePath:"' + $_ + '"' }) -join ' ') + ' /NoRestart'
+    try { $pr = Start-Process -FilePath $exe -ArgumentList $arg -PassThru -WindowStyle Hidden -RedirectStandardOutput $salida -RedirectStandardError $errores -ErrorAction Stop }
+    catch { Write-Reg "Could not start DISM: $($_.Exception.Message)"; return $null }
+    [void]$pr.Handle
+    $ini = Get-Date
+    $paso = $null; $total = $null
+    while (-not $pr.WaitForExit(3000)) {
+        $min = [int][math]::Floor(((Get-Date) - $ini).TotalMinutes)
+        $pg = Get-ProgresoDism (Read-ColaArchivo $salida)
+        # If the tail of the file no longer contains the "Processing" line, keep the last step seen.
+        if ($pg.Paso) { $paso = $pg.Paso; $total = $pg.Total }
+        $pct = Get-PctGlobalDism $paso $total $pg.Pct
+        $txtPaso = if ($total -and $total -gt 1) { ", step $paso of $total" } else { '' }
+        if ($pct -ge 0) { Set-Estado 'IN PROGRESS' "Installing $etiquetaActual from local package (DISM$txtPaso, $min min)" -Pct $pct -SinRegistro }
+        else { Set-Estado 'IN PROGRESS' "Installing $etiquetaActual from local package (DISM is preparing the package, $min min)" -SinRegistro }
+    }
+    $codigo = [int]$pr.ExitCode
+    if ($codigo -ne 0 -and $codigo -ne 3010) {
+        # Leaves the useful lines in install.log to diagnose the failure.
+        $cola = (Read-ColaArchivo $salida 8192) -split "[`r`n]+" | Where-Object { $_ -match '[A-Za-z]{3}' } | Select-Object -Last 8
+        foreach ($l in $cola) { Write-Reg "DISM: $($l.Trim())" }
+        Write-Reg 'DISM log: C:\Windows\Logs\DISM\dism.log'
+    }
+    $codigo
+}
+
+# DISM cannot install an .msu online (Server 2016: 0x80070032 "not supported"), but it does install the .cab packages inside it.
+# Extracts them with expand.exe into msu_extract\ (job folder) and returns @{ Dir; Cabs } in installation order
+# (PkgInstallOrder.txt if the .msu has it; otherwise the servicing stack, "ssu", first). WSUSSCAN.cab is not a package. $null if it cannot.
+function Expand-PaqueteMsu {
+    param([string]$Ruta)
+    $dir = Join-Path $carpeta 'msu_extract'
+    try {
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }
+        $tam = (Get-Item -LiteralPath $Ruta -ErrorAction Stop).Length
+        $necesarioGB = [math]::Ceiling($tam * 1.2 / 1GB)
+        if ((Get-LibreGB) -lt ($necesarioGB + 1)) { Write-Reg "Not enough free space to extract the package ($necesarioGB GB + 1 GB needed, $(Get-LibreGB) GB free)"; return $null }
+        New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+        $exe = Join-Path $env:windir 'System32\expand.exe'
+        $pr = Start-Process -FilePath $exe -ArgumentList "-F:* `"$Ruta`" `"$dir`"" -PassThru -WindowStyle Hidden -ErrorAction Stop
+        [void]$pr.Handle
+        $ini = Get-Date
+        while (-not $pr.WaitForExit(3000)) {
+            $min = [int][math]::Floor(((Get-Date) - $ini).TotalMinutes)
+            Set-Estado 'IN PROGRESS' "Installing $etiquetaActual from local package (extracting the .cab from the .msu, $min min)" -SinRegistro
+        }
+        if ([int]$pr.ExitCode -ne 0) { Write-Reg "expand.exe returned $($pr.ExitCode)"; Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue; return $null }
+        $todos = @(Get-ChildItem -LiteralPath $dir -Filter *.cab -File -ErrorAction Stop | Where-Object { $_.Name -ine 'WSUSSCAN.cab' })
+        if (-not $todos.Count) { Write-Reg 'The .msu has no .cab package inside'; Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue; return $null }
+        $orden = @()
+        $archOrden = Join-Path $dir 'PkgInstallOrder.txt'
+        if (Test-Path -LiteralPath $archOrden) {
+            foreach ($l in @(Get-Content -LiteralPath $archOrden -ErrorAction SilentlyContinue)) {
+                $n = ([string]$l).Trim().Trim([char]0xFEFF)
+                $f = $todos | Where-Object { $_.Name -ieq $n } | Select-Object -First 1
+                if ($f) { $orden += $f }
+            }
+        }
+        foreach ($f in @($todos | Sort-Object @{ Expression = { if ($_.Name -match 'ssu') { 0 } else { 1 } } }, Name)) { if (@($orden | ForEach-Object { $_.Name }) -notcontains $f.Name) { $orden += $f } }
+        @{ Dir = $dir; Cabs = @($orden | ForEach-Object { $_.FullName }) }
+    }
+    catch {
+        Write-Reg "Could not extract the .msu: $($_.Exception.Message)"
+        try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+        $null
+    }
+}
+
+# Installs a local package. Runs as SYSTEM, so there is no remote session problem. Returns the exit code.
+# .cab, and .msu on Server 2016 or later: DISM (real percentage; the .msu is extracted first because DISM cannot install it directly).
+# If DISM cannot process it (87 invalid parameter, 50 not supported, it does not start, or the .msu cannot be extracted),
+# it falls back to wusa, which does not report a percentage (only the elapsed time).
 function Install-Paquete {
     param([string]$Ruta)
-    if ([IO.Path]::GetExtension($Ruta) -ieq '.cab') {
-        $exe = Join-Path $env:windir 'System32\dism.exe'
-        $arg = "/Online /Add-Package /PackagePath:`"$Ruta`" /NoRestart /Quiet"
+    $esCab = [IO.Path]::GetExtension($Ruta) -ieq '.cab'
+    if ($esCab) {
+        $codigo = Install-PaqueteDism @($Ruta)
+        if ($null -eq $codigo) { return 1 } else { return [int]$codigo }
     }
-    else {
-        $exe = Join-Path $env:windir 'System32\wusa.exe'
-        $arg = "`"$Ruta`" /quiet /norestart"
+    if ((Get-BuildSO) -ge 14393) {
+        $ex = Expand-PaqueteMsu $Ruta
+        if ($ex) {
+            try { $codigo = Install-PaqueteDism $ex.Cabs }
+            finally { try { Remove-Item -LiteralPath $ex.Dir -Recurse -Force -ErrorAction SilentlyContinue } catch { } }
+            if ($null -ne $codigo -and $codigo -notin @(87, 50)) { return [int]$codigo }
+            $motivo = if ($null -eq $codigo) { 'it did not start' } else { "it returned $codigo" }
+            Write-Reg "DISM could not process the package from $([IO.Path]::GetFileName($Ruta)) ($motivo): trying wusa"
+        }
+        else { Write-Reg "Could not prepare $([IO.Path]::GetFileName($Ruta)) for DISM: trying wusa" }
     }
+    $exe = Join-Path $env:windir 'System32\wusa.exe'
+    $arg = "`"$Ruta`" /quiet /norestart"
     $pr = Start-Process -FilePath $exe -ArgumentList $arg -PassThru -WindowStyle Hidden
     [void]$pr.Handle
     $ini = Get-Date
     while (-not $pr.WaitForExit(3000)) {
         $min = [int][math]::Floor(((Get-Date) - $ini).TotalMinutes)
-        Set-Estado 'IN PROGRESS' "Installing $etiquetaActual from local package ($min min; the Windows installer does not report a percentage)" -SinRegistro
+        Set-Estado 'IN PROGRESS' "Installing $etiquetaActual from local package ($min min; wusa does not report a percentage)" -SinRegistro
     }
     # wusa can return control before its service finishes.
     $fin = (Get-Date).AddMinutes(30)
@@ -203,7 +355,7 @@ function Get-ResultadoPaquete {
         2359302     { return @{ Ok = $true;  Reinicio = $false; Texto = 'was already installed (0x00240006)' } }
         -2145124329 { return @{ Ok = $false; Reinicio = $false; Texto = "does not apply to this server ($hex): a prerequisite is missing (e.g. the previous cumulative or the SSU) or the package is for another version" } }
         -2146498530 { return @{ Ok = $false; Reinicio = $false; Texto = "does not apply to this server ($hex): a prerequisite is missing or it is already superseded by another patch" } }
-        default     { return @{ Ok = $false; Reinicio = $false; Texto = "wusa/dism returned $Codigo ($hex)" } }
+        default     { return @{ Ok = $false; Reinicio = $false; Texto = "wusa/DISM returned $Codigo ($hex)" } }
     }
 }
 
@@ -276,7 +428,7 @@ try {
     $libre = Get-LibreGB
     if ($libre -lt $trabajo.EspacioMinimoGB) { Set-Estado 'ABORTED' "Not enough space: $libre GB free"; exit 2 }
     if (Test-ReinicioPendiente) { Set-Estado 'ABORTED' 'A reboot is pending. Reboot and try again'; exit 2 }
-    if (Test-InstaladorActivo) { Set-Estado 'ABORTED' 'A wusa is already running'; exit 2 }
+    if (Test-InstaladorActivo) { Set-Estado 'ABORTED' 'Another installer (wusa or DISM) is already running'; exit 2 }
 
     Suspend-WU
     $reiniciar = $false
@@ -307,7 +459,7 @@ try {
             $cands = @(@($p.Alternativas) | Where-Object { $_ })
             if (-not $cands.Count -and $p.Paquete) { $cands = @($p.Paquete) }
             $ruta = $null
-            foreach ($rel in $cands) { $c = Join-Path $carpeta $rel; if (Test-Path -LiteralPath $c) { $ruta = $c; break } }
+            foreach ($rel in $cands) { $c = Resolve-RutaPaquete $rel; if ($c) { $ruta = $c; break } }
             if (-not $ruta) { Resume-WU; Set-Estado 'FAILED' "The SQL package for $($p.Etiqueta) did not reach this server"; exit 1 }
             $etiquetaActual = "SQL $($p.Etiqueta) ($(@($p.Instancias) -join ', '))"
             Set-Estado 'IN PROGRESS' "Installing $etiquetaActual from $([IO.Path]::GetFileName($ruta))"
@@ -325,8 +477,8 @@ try {
             if (-not $cands.Count -and $p.Paquete) { $cands = @($p.Paquete) }
             $r = $null; $codigo = $null
             foreach ($rel in $cands) {
-                $ruta = Join-Path $carpeta $rel
-                if (-not (Test-Path -LiteralPath $ruta)) { continue }
+                $ruta = Resolve-RutaPaquete $rel
+                if (-not $ruta) { continue }
                 $etiquetaActual = $p.Etiqueta
                 Set-Estado 'IN PROGRESS' "Installing $($p.Etiqueta) from local package ($([IO.Path]::GetFileName($ruta)))"
                 $codigo = Install-Paquete $ruta

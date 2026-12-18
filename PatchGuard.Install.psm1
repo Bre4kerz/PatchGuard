@@ -624,6 +624,16 @@ function Remove-PGTrabajoRemoto {
     Remove-Item -LiteralPath $ruta -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# Deletes the package folder of a server (only when its installation is VERIFIED; after a failure it stays so that the retry does not copy again).
+function Remove-PGPaquetesRemotos {
+    param([string]$DNS)
+    if (-not (Test-PGDNSValido $DNS)) { return }
+    $ruta = Join-Path (Get-PGRutaRemota $DNS) '_packages'
+    if (-not (Test-Path -LiteralPath $ruta)) { return }
+    if ((Get-Item -LiteralPath $ruta -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { Write-PGLog "${DNS}: $ruta is a link (reparse point); it is not deleted" 'WARN'; return }
+    Remove-Item -LiteralPath $ruta -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 function Restore-PGWindowsUpdate {
     param([string]$DNS)
     $guardado = Join-Path (Get-PGRutaRemota $DNS) 'wu_original.json'
@@ -727,12 +737,16 @@ function Start-PGTrabajo {
         Protect-PGCarpeta $dir
         Copy-Item (Join-Path $script:Raiz 'Install-Local.ps1') $dir -ErrorAction Stop
         if (@($pasos | Where-Object { $_.Origenes -or $_.Origen }).Count) {
-            $dp = Join-Path $dir 'packages'
-            New-Item $dp -ItemType Directory -Force | Out-Null
+            # Fixed package folder per server (not inside the job): a package that is already complete is not copied again,
+            # and a half-copied one (interrupted copy, closed window) continues from where it stopped. Install-Local.ps1 looks here too.
+            $dp = Join-Path (Get-PGRutaRemota $f.DNS) '_packages'
+            Protect-PGCarpeta $dp
             foreach ($a in @($pasos | ForEach-Object { if ($_.Origenes) { $_.Origenes } else { $_.Origen } } | Select-Object -Unique)) {
                 $destino = Join-Path $dp (Split-Path $a -Leaf)
-                $c = Copy-PGConAvance -Origen $a -Destino $destino -Etiqueta $f.Servidor
-                Write-PGLog ("{0}: copied {1} ({2:N0} MB in {3} s)" -f $f.Servidor, (Split-Path $a -Leaf), $c.MB, $c.Seg)
+                $c = Copy-PGConAvance -Origen $a -Destino $destino -Etiqueta $f.Servidor -Reusar
+                if ($c.Omitido) { Write-PGLog ("{0}: {1} is already on the server ({2:N0} MB), copy skipped" -f $f.Servidor, (Split-Path $a -Leaf), $c.MB) }
+                elseif ($c.DesdeMB -gt 0) { Write-PGLog ("{0}: copied {1} ({2:N0} MB in {3} s, resumed from {4:N0} MB)" -f $f.Servidor, (Split-Path $a -Leaf), $c.MB, $c.Seg, $c.DesdeMB) }
+                else { Write-PGLog ("{0}: copied {1} ({2:N0} MB in {3} s)" -f $f.Servidor, (Split-Path $a -Leaf), $c.MB, $c.Seg) }
             }
         }
         @{ Modo = $(if ($Buscar) { 'Search' } else { 'Install' }); Origen = $origen
@@ -1189,6 +1203,7 @@ function Test-PGPlan {
             else {
                 Restore-PGWindowsUpdate $reg.DNS
                 Remove-PGTrabajoRemoto $reg.DNS $reg.Job
+                Remove-PGPaquetesRemotos $reg.DNS
                 Set-PGEstado $reg 'VERIFIED' "Build $($eq.Build).$($eq.UBR)"
             }
         }

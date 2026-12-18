@@ -148,7 +148,8 @@ Set the default in `config.json` -> `Instalacion.Origen`:
 With local packages:
 
 - The `.msu` files are downloaded **only once** from the Microsoft Update Catalog to the PatchGuard machine and stored in `Packages\<build>\` (e.g. `Packages\17763\` for Server 2019). Option 4 downloads them before the window. Size and SHA1 are verified.
-- Each server only receives the package it needs (over SMB), and the SYSTEM task installs it with `wusa` (`dism` for `.cab`), without rebooting. Codes: `0`/`3010` = installed (3010 asks for a reboot), `0x00240006` = already installed, `0x80240017` = not applicable.
+- Each server only receives the package it needs (over SMB), and the SYSTEM task installs it with `dism`, without rebooting. DISM shows a **real percentage** in the progress bar. DISM cannot install an `.msu` directly (Server 2016 answers `0x80070032`), so the task first extracts the `.cab` packages inside it with `expand.exe` into `msu_extract\` in the job folder (about 1.2x the size of the `.msu` in free space; deleted afterwards) and installs them in the order of `PkgInstallOrder.txt` (servicing stack first). If DISM cannot process the package (code 87 or 50, it does not start, or the `.msu` cannot be extracted) it falls back to `wusa`, which only shows the elapsed time. Server 2012 R2 and earlier always use `wusa`. Codes: `0`/`3010` = installed (3010 asks for a reboot), `0x00240006` (wusa) = already installed, `0x80240017` (wusa) or `0x800F081E` (DISM) = not applicable.
+- **Packages are not copied twice.** On each server they go to a fixed folder, `C:\ProgramData\PatchGuard\_packages\`. If the file is already there with the same size and date it is skipped; the copy is written as `<file>.part` and renamed only when complete, so an interrupted copy resumes from where it stopped (rewinding 8 MB to be safe). The folder is kept if the server ends FAILED / NOT REACHED / READY TO CONTINUE and deleted when the server is VERIFIED.
 - The server **does not need internet, proxy or WSUS approval**, and the slow Windows Update search is avoided. It also works for out-of-band patches that Windows Update does not offer.
 - You can drop any `.msu`/`.cab` by hand in `Packages\<build>\` or `Packages\` (the file name must contain the KB). This is plan B if the Catalog does not answer.
 - Known prerequisites (`prerequisitos.json`, e.g. Server 2016) are downloaded and installed in order with their reboot. Other missing prerequisites fail with `0x80240017` without touching anything.
@@ -246,6 +247,7 @@ Checks, without changing anything, that PatchGuard has what it needs:
 ## Roadmap
 
 <!-- TODO: review this list and keep only what you plan to do. -->
+- [ ] Post-patch validation by role (services and applications), beyond the patch-level check
 - [ ] English keys in `config.json` (keeping the Spanish ones readable)
 - [ ] PowerShell Gallery module (`Install-Module PatchGuard`)
 - [ ] Pester tests and PSScriptAnalyzer in CI

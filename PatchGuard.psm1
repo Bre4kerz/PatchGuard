@@ -506,24 +506,49 @@ function Format-PGReloj {
 }
 
 # Copies a large file (e.g. an .msu over SMB) showing MB, bar, time and speed.
+# With -Reusar it is safe to run again after an interruption: it copies to <name>.part and renames it only when complete,
+# skips the copy if the final file is already there (same size and date) and resumes a half-copied .part (rewinds 8 MB to be safe).
 function Copy-PGConAvance {
-    param([string]$Origen, [string]$Destino, [string]$Etiqueta = '')
-    $total = (Get-Item -LiteralPath $Origen).Length
+    param([string]$Origen, [string]$Destino, [string]$Etiqueta = '', [switch]$Reusar)
+    $itemO = Get-Item -LiteralPath $Origen
+    $total = $itemO.Length
     $inicio = Get-Date
     $ult = Get-Date '2000-01-01'
+    $final = $Destino
+    $desde = 0L
+    if ($Reusar) {
+        if (Test-Path -LiteralPath $final) {
+            $d = Get-Item -LiteralPath $final
+            if ($d.Length -eq $total -and [math]::Abs(($d.LastWriteTimeUtc - $itemO.LastWriteTimeUtc).TotalSeconds) -le 2) {
+                return [pscustomobject]@{ MB = [math]::Round($total / 1MB, 1); Seg = 0; Omitido = $true; DesdeMB = 0 }
+            }
+            Remove-Item -LiteralPath $final -Force
+        }
+        $Destino = $final + '.part'
+        if (Test-Path -LiteralPath $Destino) {
+            $l = (Get-Item -LiteralPath $Destino).Length
+            if ($l -gt 16MB -and $l -lt $total) { $desde = [long]([math]::Floor(($l - 8MB) / 1MB) * 1MB) }
+        }
+    }
     $ent = $null; $sal = $null
     try {
         $ent = [IO.File]::OpenRead($Origen)
-        $sal = [IO.File]::Create($Destino)
+        if ($desde -gt 0) {
+            $sal = [IO.File]::Open($Destino, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $sal.SetLength($desde)
+            [void]$sal.Seek($desde, [IO.SeekOrigin]::Begin)
+            [void]$ent.Seek($desde, [IO.SeekOrigin]::Begin)
+        }
+        else { $sal = [IO.File]::Create($Destino) }
         $buf = New-Object byte[] (1MB)
-        $hecho = 0L
+        $hecho = $desde
         while (($n = $ent.Read($buf, 0, $buf.Length)) -gt 0) {
             $sal.Write($buf, 0, $n)
             $hecho += $n
             if (((Get-Date) - $ult).TotalSeconds -ge 1) {
                 $ult = Get-Date
                 $seg = [math]::Max(1, ((Get-Date) - $inicio).TotalSeconds)
-                Write-PGAvance ('   {0} copying {1} {2} {3:N0} of {4:N0} MB  {5}  {6:N1} MB/s' -f $Etiqueta, (Split-Path $Origen -Leaf | ForEach-Object { if ($_.Length -gt 28) { $_.Substring(0, 25) + '...' } else { $_ } }), (Get-PGBarraDescarga (100 * $hecho / [math]::Max(1, $total))), ($hecho / 1MB), ($total / 1MB), (Format-PGReloj ((Get-Date) - $inicio)), (($hecho / 1MB) / $seg))
+                Write-PGAvance ('   {0} copying {1} {2} {3:N0} of {4:N0} MB  {5}  {6:N1} MB/s' -f $Etiqueta, (Split-Path $Origen -Leaf | ForEach-Object { if ($_.Length -gt 28) { $_.Substring(0, 25) + '...' } else { $_ } }), (Get-PGBarraDescarga (100 * $hecho / [math]::Max(1, $total))), ($hecho / 1MB), ($total / 1MB), (Format-PGReloj ((Get-Date) - $inicio)), ((($hecho - $desde) / 1MB) / $seg))
             }
         }
     }
@@ -533,7 +558,11 @@ function Copy-PGConAvance {
         Write-PGAvance -Fin
     }
     if ((Get-Item -LiteralPath $Destino).Length -ne $total) { throw "The copy of $(Split-Path $Origen -Leaf) is incomplete" }
-    [pscustomobject]@{ MB = [math]::Round($total / 1MB, 1); Seg = [math]::Round(((Get-Date) - $inicio).TotalSeconds, 0) }
+    if ($Reusar) {
+        Move-Item -LiteralPath $Destino -Destination $final -Force
+        [IO.File]::SetLastWriteTimeUtc($final, $itemO.LastWriteTimeUtc)
+    }
+    [pscustomobject]@{ MB = [math]::Round($total / 1MB, 1); Seg = [math]::Round(((Get-Date) - $inicio).TotalSeconds, 0); Omitido = $false; DesdeMB = [math]::Round($desde / 1MB, 0) }
 }
 
 # Waits for an async task showing a line with a clock; returns $false when the limit is reached.
