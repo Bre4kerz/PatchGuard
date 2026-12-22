@@ -297,16 +297,21 @@ function Get-PGAppRequisitos {
         $m, $t, $c, $o = switch ($x.Estado) { 'OK' { '*', 'Correct', 'ink', 2 } 'WARN' { '!', 'Warning', 'amber', 1 } default { 'x', 'Failed', 'red', 0 } }
         [pscustomobject]@{ Marca = $m; Texto = $t; Color = $c; Trabaja = ''; Pct = 0; PctTxt = ''; Prueba = [string]$x.Prueba; Detalle = $(if ($x.Estado -ne 'OK' -and $x.Solucion) { "$($x.Detalle). $($x.Solucion)" } else { [string]$x.Detalle }); Orden = $o }
     }
+    $gpo = Get-PGGpo
     $srv = foreach ($g in @($f | Where-Object { $_.Grupo -ne 'This machine' } | Group-Object Grupo)) {
         $v = @{}; foreach ($x in $g.Group) { $v[[string]$x.Prueba] = $x }
         $mal = @($g.Group | Where-Object { $_.Estado -eq 'FAILED' }); $av = @($g.Group | Where-Object { $_.Estado -eq 'WARN' })
-        $rep = @($g.Group | Where-Object { $_.Reparar -and $_.Estado -ne 'OK' }).Count
+        $rl = @($g.Group | Where-Object { $_.Reparar -and $_.Estado -ne 'OK' } | ForEach-Object { [string]$_.Reparar }); $rep = $rl.Count; $rr = $rl -contains 'RegistroRemoto'
         $m, $t, $c, $o = if ($rep) { '!', 'Fixable', 'amber', 1 } elseif ($mal.Count) { 'x', 'Failed', 'red', 0 } elseif ($av.Count) { '!', 'Warning', 'amber', 1 } else { '*', 'Correct', 'ink', 2 }
         $cel = { param($p, $bien, $nombre) $x = $v[$p]; if (-not $x -or $x.Detalle -like 'skipped:*') { '', 'dim' } elseif ($x.Estado -eq 'OK') { $bien, 'dim' } elseif ($x.Estado -eq 'WARN') { $nombre, 'amber' } else { $nombre, 'red' } }
-        $d1 = & $cel 'DNS' 'Correct' 'Not found'; $d2 = & $cel 'SMB 445' 'Yes' 'Closed'; $d3 = & $cel 'Remote registry' 'Yes' $(if ($rep) { 'Service stopped' } else { 'Denied' }); $d4 = & $cel 'Write to C$' 'Yes' 'Denied'; $d5 = & $cel 'Remote scheduled tasks' 'Yes' 'Denied'
+        $d1 = & $cel 'DNS' 'Correct' 'Not found'; $d2 = & $cel 'SMB 445' 'Yes' $(if ($v['SMB 445'] -and $v['SMB 445'].Detalle -like 'nothing answers*') { 'No answer' } else { 'Closed' }); $d3 = & $cel 'Remote registry' 'Yes' $(if ($rr) { 'Service stopped' } else { 'Denied' }); $d4 = & $cel 'Write to C$' 'Yes' 'Denied'; $d5 = & $cel 'Remote scheduled tasks' 'Yes' $(if ($rl -contains 'Firewall') { 'Firewall' } else { 'Denied' })
         $gb = if ($v['Space on C:'] -and $v['Space on C:'].Detalle -match '^([\d.,]+) GB') { "$($Matches[1]) GB" } else { '' }
         $sol = @($g.Group | Where-Object { $_.Estado -ne 'OK' -and $_.Solucion })[0]
-        [pscustomobject]@{ Marca = $m; Texto = $t; Color = $c; Trabaja = ''; Pct = 0; PctTxt = ''; Servidor = $g.Name; Nombre = $d1[0]; NombreColor = $d1[1]; P445 = $d2[0]; P445Color = $d2[1]; Reg = $d3[0]; RegColor = $(if ($rep) { 'amber' } else { $d3[1] }); C = $d4[0]; CColor = $d4[1]; Tareas = $d5[0]; TareasColor = $d5[1]; Espacio = $gb; Arreglo = $(if ($sol) { [string]$sol.Solucion } else { '' }); Reparable = [bool]$rep; Orden = $o }
+        if ($gpo -and $gpo.Servidores -contains $g.Name -and $v['SMB 445'] -and $v['SMB 445'].Estado -ne 'OK') {
+            $hg = [datetime]$gpo.Fecha
+            $sol = [pscustomobject]@{ Solucion = $(if (((Get-Date) - $hg).TotalHours -lt 3) { "Waiting for the group policy of $($hg.ToString('HH:mm')). It takes up to 2 hours; Open now does it at once." } else { "The group policy is from $($hg.ToString('yyyy-MM-dd HH:mm')) and it is still closed: it is off, or another firewall blocks it." }) }
+        }
+        [pscustomobject]@{ Marca = $m; Texto = $t; Color = $c; Trabaja = ''; Pct = 0; PctTxt = ''; Servidor = $g.Name; Nombre = $d1[0]; NombreColor = $d1[1]; P445 = $d2[0]; P445Color = $(if ($rl -contains 'Acceso' -or $rl -contains 'Politica') { 'amber' } else { $d2[1] }); Reg = $d3[0]; RegColor = $(if ($rr) { 'amber' } else { $d3[1] }); C = $d4[0]; CColor = $d4[1]; Tareas = $d5[0]; TareasColor = $(if ($rl -contains 'Firewall') { 'amber' } else { $d5[1] }); Espacio = $gb; Arreglo = $(if ($sol) { [string]$sol.Solucion } else { '' }); Reparable = [bool]$rep; Repara = ($rl -join ','); Orden = $o }
     }
     [pscustomobject]@{ Fecha = $u.LastWriteTime; Local = @($loc | Sort-Object Orden); Servidores = @($srv | Sort-Object Orden, Servidor); Crudo = $f }
 }
@@ -504,6 +509,24 @@ function Get-PGAppLectura {
     $inv
 }
 
+# Reads some servers again and compares them: after a reboot what was read before is old (build, last boot, what is missing).
+function Update-PGAppServidores {
+    param($Cfg, [string[]]$Servidores, [int]$Hilos = 10)
+    $inv = @(Get-PGAppInventarioGuardado)
+    $q = @($inv | Where-Object { $Servidores -contains $_.Nombre -and $_.DNS }); if (-not $q.Count) { return }
+    try {
+        Write-PGLog "Reading again: $(@($q | ForEach-Object { $_.Nombre }) -join ', ')"
+        $n = @(Get-PGInventario -Servidores @($q | ForEach-Object { [pscustomobject]@{ Nombre = $_.Nombre; DNS = $_.DNS; SO_AD = $null; EsDC = $_.EsDC; UltimoLogon = $_.UltimoLogon } }) -Hilos $Hilos -TimeoutMs $Cfg.TimeoutPuertoMs | Where-Object { $_.Build })
+        if (-not $n.Count) { return }
+        $nom = @($n | ForEach-Object { $_.Nombre })
+        $nuevo = @($inv | Where-Object { $nom -notcontains $_.Nombre }) + $n
+        $ri = Join-Path (Join-Path $script:Raiz 'Data') 'inventario.xml'; $f = (Get-Item $ri).LastWriteTime
+        $nuevo | Export-Clixml $ri; (Get-Item $ri).LastWriteTime = $f
+        [void](Invoke-PGAppEvaluacion $Cfg $nuevo)
+    }
+    catch { Write-PGLog "They could not be read again: $($_.Exception.Message)" 'WARN' }
+}
+
 function Get-PGAppInventarioGuardado { $r = Join-Path (Join-Path $script:Raiz 'Data') 'inventario.xml'; if (Test-Path $r) { @(Import-Clixml $r) } }
 
 # Compares an inventory with the vulnerabilities. With -Reporte it also writes the html; without it, only what the window shows.
@@ -598,7 +621,58 @@ function Invoke-PGAppOperacion {
             Install-PGPlan -Plan $P.Plan -Anillo $an -Servidor $srv -Config $cfg -Simular:([bool]$P.Simular) -AprobarManual:($an -eq 'MANUAL') -Origen $P.Origen
         }
         'continuar' { Resume-PGPlan -Plan $P.Plan -Config $cfg }
-        'verificar' { Test-PGPlan -Plan $P.Plan -Config $cfg -Todos -Servidor $P.Servidores }
+        'verificar' {
+            $v = @(Get-PGPorVerificar -Todos | Where-Object { -not $P.Servidores -or $P.Servidores -contains $_.Servidor } | ForEach-Object { [string]$_.Servidor })
+            Test-PGPlan -Plan $P.Plan -Config $cfg -Todos -Servidor $P.Servidores
+            if ($v.Count) { Update-PGAppServidores $cfg $v $hilos }
+        }
+        'arreglar' {
+            # What stopped an installation and can be fixed from here. What could not be fixed is returned with the reason.
+            foreach ($x in @($P.Items)) {
+                try {
+                    if ($x.Que -eq 'Firewall') { Write-PGLog "$($x.Servidor): opening its firewall for this machine"; $o = Set-PGFirewallTareas $x.Servidor $x.DNS }
+                    else {
+                        Write-PGLog "$($x.Servidor): emptying its Windows Update cache"; $o = Clear-PGEspacio $x.Servidor $x.DNS
+                        if ($null -ne $o.Libre -and [double]$o.Libre -lt [double]$cfg.Instalacion.EspacioMinimoGB) { throw "$($o.Detalle), but it needs $($cfg.Instalacion.EspacioMinimoGB) GB. Free the rest by hand (old logs, backups, the recycle bin) or lower the minimum in Settings" }
+                    }
+                    Write-PGLog "$($x.Servidor): $($o.Detalle)"
+                    [pscustomobject]@{ Servidor = $x.Servidor; Ok = $true; Detalle = [string]$o.Detalle }
+                }
+                catch { Write-PGLog "$($x.Servidor): $($_.Exception.Message)" 'WARN'; [pscustomobject]@{ Servidor = $x.Servidor; Ok = $false; Detalle = $_.Exception.Message } }
+            }
+        }
+        'cerrarfirewall' {
+            foreach ($x in @(Get-PGFirewallAbiertos)) {
+                try { $o = Set-PGFirewallTareas $x.Server $x.DNS -Cerrar; Write-PGLog "$($x.Server): $($o.Detalle)"; [pscustomobject]@{ Servidor = $x.Server; Ok = $true; Detalle = [string]$o.Detalle } }
+                catch { Write-PGLog "$($x.Server): $($_.Exception.Message)" 'WARN'; [pscustomobject]@{ Servidor = $x.Server; Ok = $false; Detalle = $_.Exception.Message } }
+            }
+            if (Get-PGGpo) {
+                try { $o = Remove-PGGpo; Write-PGLog $o.Detalle; [pscustomobject]@{ Servidor = 'Group policy'; Ok = $true; Detalle = [string]$o.Detalle } }
+                catch { Write-PGLog "Group policy: $($_.Exception.Message)" 'WARN'; [pscustomobject]@{ Servidor = 'Group policy'; Ok = $false; Detalle = $_.Exception.Message } }
+            }
+        }
+        'hyperv' { Open-PGPorHyperV -Destinos @($P.Destinos) -Hosts @($P.Hosts) -Cred $P.Cred }
+        'politica' {
+            $o = New-PGGpo @($P.Destinos)
+            Write-PGLog "Group policy created for $(@($o.Van) -join ', '): they pick it up by themselves in up to two hours"
+            foreach ($n in @($o.No)) { Write-PGLog "${n}: it is not a computer of the domain, the group policy does not reach it" 'WARN' }
+            $o
+        }
+        'mudar' {
+            # The folder is in a temporary profile: Windows deletes it when signing out.
+            if (Test-Path -LiteralPath $P.Destino) { throw "$($P.Destino) already exists" }
+            New-Item $P.Destino -ItemType Directory -Force | Out-Null
+            $todo = @(Get-ChildItem -LiteralPath $script:Raiz -Recurse -Force -File); $k = 0
+            foreach ($a in $todo) {
+                $d = Join-Path $P.Destino $a.FullName.Substring($script:Raiz.TrimEnd('\').Length + 1); $c = Split-Path $d -Parent
+                if (-not (Test-Path -LiteralPath $c)) { New-Item $c -ItemType Directory -Force | Out-Null }
+                Copy-Item -LiteralPath $a.FullName $d -Force; $k++
+                if ($k % 5 -eq 0) { Write-PGAvance "Copying $k of $($todo.Count) files" }
+            }
+            foreach ($d in 'Data', 'Plans', 'Packages', 'Logs', 'Reports') { New-Item (Join-Path $P.Destino $d) -ItemType Directory -Force | Out-Null }
+            Write-PGAvance -Fin
+            [pscustomobject]@{ Destino = $P.Destino }
+        }
         'aceptar' { Confirm-PGServicios @($P.Servidores) }
         'orden' {
             $eq = @(Get-PGInventario -Servidores @($P.Destinos | ForEach-Object { [pscustomobject]@{ Nombre = $_.Servidor; DNS = $_.DNS; EsDC = $false } }) -TimeoutMs $cfg.TimeoutPuertoMs)
@@ -610,7 +684,7 @@ function Invoke-PGAppOperacion {
             $directo = { if ($null -eq $script:directo) { $script:directo = (Read-PGApp 'The reboot task could not be used' 'An antivirus or XDR can block it. PatchGuard can order the reboot directly with shutdown.exe instead.' @(@{ Clave = 'no'; Texto = 'Do not reboot' }, @{ Clave = 'si'; Texto = 'Use shutdown.exe'; Principal = $true })) -eq 'si' }; $script:directo }
             $seguir = { param($Malos) (Read-PGApp "$(Format-PGAppLista @($Malos | ForEach-Object { $_.Servidor })) did not come back" ("$(@($Malos | ForEach-Object { "$($_.Servidor): $($_.Motivo)" }) -join "`n")`n`nCheck it before rebooting the next ones.") @(@{ Clave = 'seguir'; Texto = 'Reboot the next ones' }, @{ Clave = 'parar'; Texto = 'Stop here'; Principal = $true })) -eq 'seguir' }
             $r = Invoke-PGReinicioAhora -Orden $P.Orden -Config $cfg -Continuar $seguir -PreguntarDirecto $directo
-            if ($P.Verificar -and $r.Bien.Count) { Write-PGLog 'Verifying the ones that are back'; Test-PGPlan -Plan (Get-PGUltimoPlan) -Config $cfg -Todos -Servidor $r.Bien }
+            if ($P.Verificar -and $r.Bien.Count) { Write-PGLog 'Verifying the ones that are back'; Test-PGPlan -Plan (Get-PGUltimoPlan) -Config $cfg -Todos -Servidor $r.Bien; Update-PGAppServidores $cfg $r.Bien $hilos }
             $yo = @($P.Orden | Where-Object { $_.Grupo -eq 'SELF' }); $mio = $false
             if ($yo.Count -and -not $r.Parado) { $mio = [bool](Send-PGReinicio $yo[0] $directo) }
             [pscustomobject]@{ Bien = @($r.Bien); Mal = @($r.Mal); Parado = [bool]$r.Parado; Yo = $mio }

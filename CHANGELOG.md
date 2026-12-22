@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.1.1 (2026-12-22)
+
+What stops an installation can now be fixed from the window, without going into each server.
+
+### Added
+- **Fix and install**: when a server fails because its firewall blocks remote scheduled tasks or because it has little free space, PatchGuard fixes it and installs again.
+- **Port 445 closed.** Requirements says what the server does answer, and how to open the port, always only for the machine that runs PatchGuard:
+  - **Repair**, through WinRM or WMI.
+  - **Open by policy**, with a group policy for the servers you choose.
+  - **Open now**, without waiting for the policy: Remote Desktop with the command already copied, the command for an antivirus console, or through the Hyper-V host (PowerShell Direct).
+- **Close firewall** takes away the rules and the policy that PatchGuard created.
+- While it is open, PatchGuard looks every minute and says which servers opened the port.
+- A server that is off is told apart from one with the port closed, with its last sign-in to the domain.
+- If the folder is inside a temporary Windows profile, it offers to copy itself to `C:\PatchGuard`.
+
+### Changed
+- After a reboot or a verification the servers are read again.
+- Services and checks are also compared between two patches of the same server. If something stopped, the next patch waits.
+- SQL instances whose service is disabled are not patched: they show as `REVIEW`.
+- Veeam servers are always manual.
+- `config.json`, `checks.json` and `vigilancia.json` now come in `defaults`, and are created the first time. Copying a new version on top no longer overwrites your settings.
+
+### Fixed
+- When a scheduled task could not be created, the message showed a harmless warning instead of the real error.
+- A server that failed to start stayed in "Copying", and was not counted or listed at the end.
+- The empty message of the Requirements tab overlapped the table of servers.
+
 ## v1.1 (2026-12-22)
 
 PatchGuard now has a window, can undo what it installed, and checks that the applications still work after each patch.

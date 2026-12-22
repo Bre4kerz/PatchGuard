@@ -71,6 +71,9 @@
           <ContentPresenter Grid.Column="1" Margin="9,0,0,0" VerticalAlignment="Center"/></Grid>
         <ControlTemplate.Triggers><Trigger Property="IsChecked" Value="True"><Setter TargetName="p" Property="Visibility" Value="Visible"/><Setter TargetName="c" Property="Stroke" Value="{DynamicResource Green}"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
     </Style>
+    <Style TargetType="PasswordBox">
+      <Setter Property="Background" Value="{DynamicResource Bg}"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="CaretBrush" Value="{DynamicResource Ink}"/><Setter Property="BorderBrush" Value="{DynamicResource Dim}"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Height" Value="30"/><Setter Property="Padding" Value="5,0"/><Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
     <Style TargetType="TextBox">
       <Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Background" Value="{DynamicResource Bg}"/><Setter Property="CaretBrush" Value="{DynamicResource Ink}"/><Setter Property="Height" Value="30"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox"><Border x:Name="b" Background="{TemplateBinding Background}" BorderBrush="{DynamicResource Dim}" BorderThickness="1" CornerRadius="2"><ScrollViewer x:Name="PART_ContentHost" Margin="7,0" VerticalAlignment="Center"/></Border>
@@ -164,7 +167,7 @@
       <Grid x:Name="V_Reports" Visibility="Collapsed"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <Border Style="{StaticResource Titulo}"><TextBlock x:Name="H_Reportes" VerticalAlignment="Center"/></Border><DataGrid Grid.Row="1" x:Name="T_Reportes"/><TextBlock Grid.Row="1" x:Name="A_Reports" Style="{StaticResource Aviso}"/><Border Grid.Row="2" Style="{StaticResource Titulo}"><TextBlock x:Name="H_Archivos" VerticalAlignment="Center"/></Border><DataGrid Grid.Row="3" x:Name="T_Archivos"/></Grid>
       <Grid x:Name="V_Requirements" Visibility="Collapsed"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="2*"/><RowDefinition Height="Auto"/><RowDefinition Height="3*"/></Grid.RowDefinitions>
-        <Border Style="{StaticResource Titulo}"><TextBlock x:Name="H_Local" VerticalAlignment="Center"/></Border><DataGrid Grid.Row="1" x:Name="T_Local"/><Border Grid.Row="2" Style="{StaticResource Titulo}"><TextBlock x:Name="H_Servidores" VerticalAlignment="Center"/></Border><DataGrid Grid.Row="3" x:Name="T_Servidores"/><TextBlock Grid.Row="1" Grid.RowSpan="3" x:Name="A_Requirements" Style="{StaticResource Aviso}"/></Grid>
+        <Border Style="{StaticResource Titulo}"><TextBlock x:Name="H_Local" VerticalAlignment="Center"/></Border><DataGrid Grid.Row="1" x:Name="T_Local"/><Border Grid.Row="2" Style="{StaticResource Titulo}"><TextBlock x:Name="H_Servidores" VerticalAlignment="Center"/></Border><DataGrid Grid.Row="3" x:Name="T_Servidores"/><TextBlock Grid.Row="1" x:Name="A_Requirements" Style="{StaticResource Aviso}"/><TextBlock Grid.Row="3" x:Name="A_Servidores" Style="{StaticResource Aviso}"/></Grid>
     </Grid>
 
     <GridSplitter Grid.Row="4" HorizontalAlignment="Stretch" Background="{DynamicResource Line}" ResizeBehavior="PreviousAndNext"/>
@@ -174,7 +177,7 @@
       <Grid x:Name="Detalle" Grid.Row="1"/>
     </Grid>
 
-    <Border Grid.Row="6" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0"><DockPanel LastChildFill="False"><StackPanel x:Name="Pie" Orientation="Horizontal" Margin="16,0" VerticalAlignment="Center"/><TextBlock Text="v1.1, by Bre4ker" DockPanel.Dock="Right" Foreground="{DynamicResource Dim}" VerticalAlignment="Center" Margin="0,0,16,0"/></DockPanel></Border>
+    <Border Grid.Row="6" Background="{DynamicResource Panel}" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0"><DockPanel LastChildFill="False"><StackPanel x:Name="Pie" Orientation="Horizontal" Margin="16,0" VerticalAlignment="Center"/><TextBlock Text="v1.1.1, by Bre4ker" DockPanel.Dock="Right" Foreground="{DynamicResource Dim}" VerticalAlignment="Center" Margin="0,0,16,0"/></DockPanel></Border>
 
     <Grid x:Name="Velo" Grid.RowSpan="7" Visibility="Collapsed"><Rectangle Fill="#000000" Opacity="0.5"/>
       <Border x:Name="Caja" Width="760" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,24" Background="{DynamicResource Bg}" BorderBrush="{DynamicResource Dim}" BorderThickness="1" KeyboardNavigation.TabNavigation="Cycle">

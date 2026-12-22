@@ -7,6 +7,10 @@ Logs/*
 !Logs/.gitkeep
 Plans/
 Packages/
+# Your settings: PatchGuard creates them from defaults/ the first time
+/config.json
+/checks.json
+/vigilancia.json
 servers.txt
 config.previous.json
 estado.json

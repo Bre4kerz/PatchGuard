@@ -19,6 +19,8 @@ PatchGuard is a PowerShell tool that inventories your Windows servers, checks th
 
 **New in v1.1:** a window with everything, a restore point with rollback, and checks of services, web sites and databases before and after each patch. See the [changelog](CHANGELOG.md).
 
+**New in v1.1.1:** what stops an installation (a closed firewall, port 445, little free space) is fixed from the window.
+
 ## Why
 
 Patching dozens of servers by hand every month does not scale, and many small and mid-size environments have no WSUS. PatchGuard answers three questions for every server: what is missing, how urgent it is, and how to install it safely.
@@ -50,6 +52,7 @@ It follows the light or dark theme of Windows:
 - **Restore point and rollback**: uninstalls only what PatchGuard added.
 - **Reboots** at the time you choose, or right now in a safe order: DCs, SQL and cluster nodes one at a time, and this machine last.
 - **HTML and CSV reports**, with what changed since the previous one, and by email.
+- **Fixes what gets in the way**: opens the firewall of a server only for the PatchGuard machine, or frees the Windows Update cache, and installs again. It can leave the firewall as it was.
 - **Demo mode** with 15 invented servers, to try it without touching the network.
 
 ## Safety first
@@ -78,7 +81,7 @@ It follows the light or dark theme of Windows:
    ```powershell
    Get-ChildItem C:\PatchGuard -Recurse | Unblock-File
    ```
-3. Edit `config.json`: client name, servers to exclude and proxy if needed.
+3. Open PatchGuard once: it creates `config.json` from `defaults`. Then fill in **Settings** (Requirements tab): client name, servers to exclude and proxy if needed.
 4. Restrict the folder to administrators: it stores the inventory of the whole network.
 5. Try the demo first: double click `PatchGuard demo.cmd`. It uses invented servers and does not touch the network.
 6. Double click `PatchGuard.cmd` (Windows asks for administrator permission), or:
@@ -89,6 +92,8 @@ It follows the light or dark theme of Windows:
    .\Start-PatchGuard.ps1 -Console     # text menus: S = scan (read only), I = install (with approval)
    .\Start-PatchGuard.ps1 -Automatic   # scan everything in one go, for a scheduled task
    ```
+
+**To update:** close PatchGuard and copy the new version on top of the folder. Your settings, watchlist, checks, plan and records are kept.
 
 Reports are saved in `Reports\` (HTML and CSV) and logs in `Logs\`. Run **Check** in the Requirements tab (option `C` or `6` in the text menus) the first time you use it in a new environment.
 
@@ -146,6 +151,42 @@ The keys of the menus still work (they are next to each button): `1` analyze, `2
 - Settings (Requirements tab, Edit settings) changes `config.json`; the previous one is kept in `config.previous.json`. The theme follows Windows (light or dark) or can be fixed there.
 - **Add server** and **Exclude** write `Agregar` and `Excluir` in `config.json`. Added servers are read even if they are not in Active Directory.
 - The window and the menus share the same files (plan, records, packages): you can go from one to the other, but not install from both at the same time.
+
+</details>
+
+<details>
+<summary><b>What PatchGuard fixes by itself, and port 445 closed</b></summary>
+
+When a server cannot be installed for one of these reasons, the notice has the button **Fix and install**: it fixes it and installs again. The same fixes are in Requirements, **Repair**, to do them before.
+
+| Problem | What it does |
+|---|---|
+| The firewall blocks remote scheduled tasks | Enables the rules `Remote Scheduled Tasks Management` on that server, only for the address of this machine. It goes through SMB with a temporary service that runs `Firewall-Local.ps1` once and is deleted. **Close firewall** (Requirements) leaves the rules as they were |
+| Port 445 is closed, but the server answers WinRM or WMI | Creates on the server the rule `PatchGuard_445`, only for the address of this machine. **Close firewall** deletes it |
+| Less free space than `EspacioMinimoGB` | Empties `C:\Windows\SoftwareDistribution\Download`, the Windows Update cache. Nothing else is deleted |
+| Remote Registry stopped | Starts it |
+
+**Port 445 closed and nothing else to go in through.** Requirements, **Open by policy**: creates the group policy `PatchGuard access`, which opens port 445 and remote scheduled tasks only for the address of this machine and only on the servers you check. It is linked to their OUs. They pick it up by themselves in up to two hours, without rebooting. PatchGuard looks every minute while it is open and says which ones opened. It needs a Domain Admin and a machine of the domain. **Close firewall** deletes the policy. It does not help if what blocks is the firewall of the network or of the antivirus.
+
+**Open now** does not wait, with or without the policy. It gives the command that opens the port, to run it on the server as administrator, and three ways to get there:
+
+- **Remote Desktop**: opens the connection with the command already copied; you paste it.
+- **Copy command**: for the console of an antivirus that runs commands on several servers at once.
+- **Through Hyper-V**: PatchGuard goes into the virtual machines through their host (PowerShell Direct), without using their network. It asks for an account that is an administrator inside them, uses it once and does not save it. The host needs WinRM, and both need Windows Server 2016 or later.
+
+`No answer` in the Port 445 column means that nothing answered: the server is off, or its firewall closes everything. The date of its last sign-in to the domain helps to tell; after more than 45 days PatchGuard takes it as off or retired and does not offer the policy.
+
+Outside a domain (a Hyper-V host with `servers.txt`) there is no policy: only WinRM or WMI, with an account that is an administrator on those servers.
+
+Without asking:
+
+- After a reboot or a verification it **reads those servers again**: build, last boot and what is missing.
+- **Between two patches** of the same server it compares services and checks with those from before. If something stopped, it does not go on with the next patch until you review it.
+- A SQL instance whose service is **disabled** is not patched: it shows as `REVIEW`.
+- A Veeam server (role `Veeam`) is always manual, and the reboot dialog reminds you to check that no backup is running.
+- If PatchGuard is inside a **temporary Windows profile**, it offers to copy itself to `C:\PatchGuard`: Windows deletes that profile when you sign out.
+
+An antivirus or XDR can block the temporary service. Then PatchGuard says so and the rules are enabled by hand.
 
 </details>
 
@@ -405,6 +446,7 @@ Checks, without changing anything, that PatchGuard has what it needs:
 - [x] Post-patch validation by role (services and applications), beyond the patch-level check (v1.1)
 - [x] Restore point and rollback (v1.1)
 - [x] Graphical window (v1.1)
+- [x] Fix firewall, port 445 and free space from the window (v1.1.1)
 - [ ] English keys in `config.json` (keeping the Spanish ones readable)
 - [ ] PowerShell Gallery module (`Install-Module PatchGuard`)
 - [ ] Pester tests and PSScriptAnalyzer in CI

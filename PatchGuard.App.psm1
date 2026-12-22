@@ -63,6 +63,7 @@ function Start-PGApp {
     $script:W.Add_PreviewKeyDown({ param($s, $e) try { Invoke-PGTecla $e } catch { Write-PGApunte 'ERROR' "Key: $($_.Exception.Message) [$($_.InvocationInfo.ScriptLineNumber)]" } })
     $script:W.Add_Closing({ param($s, $e) Stop-PGApp $e })
     Read-PGFondo 'datos' 'Get-PGAppDatos' @() { param($r) Set-PGDatos $r }
+    $script:S.Temporal = -not $Demo -and $Raiz -match '(?i)^[A-Z]:\\Users\\TEMP(\.[^\\]+)*\\'
     $script:W.Focusable = $true; $script:W.Add_ContentRendered({ [void]$script:W.Focus() })
     if ($Prueba) { . $Prueba }
     [void]$script:W.ShowDialog()
@@ -305,7 +306,7 @@ $script:Barras = @{
     Vulnerabilities = @(@('Update from Microsoft and CISA', 'U', 'fuentes'), @('Download again', '', 'fuentesforzar', 'Even what was already downloaded'), '-', @('Edit watch list', '', 'vigilancia', 'Opens vigilancia.json'), @('Export CSV', '', 'exportar'))
     Packages = @(@('Download', '4', 'descargar'), @('Stop', '', 'parar'), '-', @('Check offer', '3', 'oferta'), @('Import a file', '', 'importar', 'A .msu, .cab or .exe that you downloaded on another machine'), @('Open folder', '', 'carpetapaquetes'))
     Reports = @(@('Generate report', '3', 'reporte', 'With the last inventory'), @('Update, read and generate', 'A', 'reportetodo'), '-', @('Open', '', 'abrirreporte'), @('Open folder', '', 'carpetareportes'), @('Send by email', '', 'correo'), @('Delete', '', 'borrarreporte'))
-    Requirements = @(@('Check', 'C', 'requisitos', 'This machine and all the servers'), @('Check only this machine', '', 'requisitoslocal'), @('Check a server', '', 'requisitosuno'), '-', @('Repair', '', 'reparar'), @('Edit settings', '', 'ajustes'), @('Export CSV', '', 'exportar'))
+    Requirements = @(@('Check', 'C', 'requisitos', 'This machine and all the servers'), @('Check only this machine', '', 'requisitoslocal'), @('Check a server', '', 'requisitosuno'), '-', @('Repair', '', 'reparar'), @('Open by policy', '', 'politica', 'For the servers with port 445 closed that cannot be opened from here'), @('Open now', '', 'abrirya', 'Opens port 445 without waiting: Remote Desktop, the antivirus console or the Hyper-V host'), @('Close firewall', '', 'cerrarfirewall', 'Leaves the firewall of the servers as it was before PatchGuard opened it'), @('Edit settings', '', 'ajustes'), @('Export CSV', '', 'exportar'))
 }
 
 function Initialize-PGVista {
@@ -402,7 +403,9 @@ function Update-PGBotones {
         elseif ($a -in 'anillos', 'oferta', 'descargar', 'instalar', 'manual', 'diferir' -and -not $d.Plan) { $si = $false }
         elseif ($a -in 'leeruno', 'excluir' -and -not $script:S.Sel.Inventory) { $si = $false }
         elseif ($a -in 'abrirreporte', 'correo', 'borrarreporte' -and -not $script:S.Sel.Reportes) { $si = $false }
-        elseif ($a -eq 'reparar' -and $si) { $si = [bool]@($script:S.Requisitos.Crudo | Where-Object { $_.Reparar -and $_.Estado -ne 'OK' }).Count }
+        elseif ($a -eq 'reparar' -and $si) { $si = [bool]@(Get-PGReparables).Count }
+        elseif ($a -in 'politica', 'abrirya' -and $si) { $si = [bool]@(Get-PGCerrados445).Count }
+        elseif ($a -eq 'cerrarfirewall' -and $si) { $si = [bool](@(Get-PGFirewallAbiertos).Count -or (Get-PGGpo)) }
         $b.IsEnabled = $si
     }
 }
@@ -446,8 +449,10 @@ function Set-PGDatos {
     & $vacio 'Packages' 'Packages' "There is no plan, so no package is needed."
     & $vacio 'Reports' 'Reportes' "No reports yet."
     & $vacio 'Requirements' 'Local' "Nothing has been checked yet.`nUse Check to see if this machine and the servers have what PatchGuard needs."
+    & $vacio 'Servidores' 'Servidores' $(if ($script:S.Tablas.Local.Rows.Count) { 'Only this machine was checked. Use Check to include the servers.' } else { '' })
     foreach ($o in $script:C.Origen.Children) { if ($o -is [Windows.Controls.RadioButton]) { $o.IsChecked = ($o.Tag -eq 'Packages') -eq ($D.Config.Instalacion.Origen -eq 'Packages') } }
     Update-PGContadores; Update-PGPie; Update-PGBotones; Update-PGLinea; Show-PGDetalle
+    if ($script:S.Temporal -and -not $script:S.Op) { $script:S.Temporal = $false; Show-PGDlgMudar }
 }
 
 function Update-PGContadores {
@@ -493,6 +498,14 @@ function Set-PGFilaViva {
 
 function Set-PGAviso { param([string]$Color, [string]$Fuerte, [string]$Texto, $Botones) $script:S.Aviso = @{ Color = $Color; Fuerte = $Fuerte; Texto = $Texto; Botones = @($Botones | Where-Object { $_ }) }; Update-PGLinea }
 
+# Servers whose last installation did not start because of something that PatchGuard can fix by itself.
+function Get-PGArreglables {
+    foreach ($f in @($script:S.Tablas.Patching.Rows | Where-Object { $_['Est'] -eq 'failed' })) {
+        $q = if ($f['Nota'] -like '*firewall of the server blocks*' -or $f['Nota'] -like '*schtasks /Create*/ST is earlier*') { 'Firewall' } elseif ($f['Nota'] -like 'Not enough space*') { 'Espacio' } else { continue }
+        $r = Get-PGReg $f['Servidor']; [pscustomobject]@{ Servidor = [string]$f['Servidor']; DNS = $(if ($r -and $r.DNS) { [string]$r.DNS } else { [string]$f['DNS'] }); Que = $q; Origen = $(if ($r) { [string]$r.Origen } else { '' }) }
+    }
+}
+
 function Get-PGSiguiente {
     $d = $script:S.Datos
     if (-not $d) { return @{ Fuerte = 'Opening...'; Texto = ''; Botones = @() } }
@@ -505,6 +518,7 @@ function Get-PGSiguiente {
     $x = & $de @('noanswer'); if ($x.Count) { return @{ Fuerte = "$(Format-PGAppLista $x 3) $(& $s $x 'was' 'were') still installing the last time."; Texto = 'Verify asks how it ended.'; Botones = @(, @('Verify', 'verificar', $true)) } }
     $x = & $de @('continue'); if ($x.Count) { return @{ Fuerte = "$(Format-PGAppLista $x 3) $(& $s $x 'is' 'are') ready for the next patch."; Texto = 'The first one needed a reboot before going on.'; Botones = @(, @('Continue', 'continuar', $true)) } }
     $x = & $de @('verify'); if ($x.Count) { return @{ Fuerte = "$(Format-PGAppLista $x 3) can be verified."; Texto = 'Compares the build, the services and the checks with those from before.'; Botones = @(, @('Verify', 'verificar', $true)) } }
+    $x = @(Get-PGArreglables); if ($x.Count) { $nx = @($x | ForEach-Object { $_.Servidor }); return @{ Fuerte = "$(Format-PGAppLista $nx 3) could not be installed."; Texto = "$(if (@($x | Where-Object { $_.Que -eq 'Firewall' }).Count) { 'The firewall is closed' })$(if (@($x | Select-Object -ExpandProperty Que -Unique).Count -gt 1) { ' or ' })$(if (@($x | Where-Object { $_.Que -eq 'Espacio' }).Count) { 'There is not enough space' }). PatchGuard can fix it." -creplace ' or There', ' or there'; Botones = @(@('Fix and install', 'arreglar', $true), @('Set aside', 'diferir', $false)) } }
     $x = & $de @('failed'); if ($x.Count) { return @{ Fuerte = "$(Format-PGAppLista $x 3) failed."; Texto = 'The reason is in its detail. Install it again, or set it aside so the next ring can go on.'; Botones = @(@('Install again', 'instalar', $true), @('Set aside', 'diferir', $false)) } }
     $p = @($f | Where-Object { $_['Anillo'] -and $_['Est'] -notin 'verified', 'ok', 'rolledback' })
     $x = @($p | Where-Object { $_['Anillo'] -notin 'MANUAL', 'DEFERRED', 'OPEN' -and -not $_['Aprobado'] })
@@ -555,12 +569,18 @@ function Get-PGLineaPaq {
     $n = @($dt.Rows | Where-Object { $_['Texto'] -eq 'Missing' }).Count; $t = @($dt.Rows | Where-Object { $_['Texto'] -ne 'Not needed now' }).Count
     if ($n) { @{ Fuerte = "$n of $t packages $(if ($n -eq 1) { 'is' } else { 'are' }) missing."; Texto = $(if ($script:S.Datos.Config.Instalacion.Origen -eq 'Packages') { 'Without it, the server that needs it is skipped.' } else { 'They are only needed to send them from this machine (SQL always needs it).' }); Botones = @(, @('Download', 'descargar', $true)) } } elseif ($t) { @{ Fuerte = "The $t packages of the plan are ready."; Texto = '' } } else { @{ Fuerte = ''; Texto = 'The plan needs no local packages.' } }
 }
+# What Repair fixes from here, and the servers with port 445 closed (a group policy can open it in the ones of the domain).
+function Get-PGReparables { @($script:S.Requisitos.Crudo | Where-Object { $_.Reparar -and $_.Reparar -ne 'Politica' -and $_.Estado -ne 'OK' }) }
+function Get-PGCerrados445 { @($script:S.Requisitos.Crudo | Where-Object { $_.Prueba -eq 'SMB 445' -and $_.Estado -ne 'OK' -and $_.Reparar -in 'Acceso', 'Politica' }) }
 function Get-PGLineaReq {
     $q = $script:S.Requisitos; if (-not $q -or -not $q.Fecha) { return @{ Fuerte = 'Nothing has been checked yet.'; Texto = 'It takes about a minute and changes nothing.'; Botones = @(, @('Check', 'requisitos', $true)) } }
-    $mal = @($q.Servidores | Where-Object { $_.Texto -eq 'Failed' } | ForEach-Object { $_.Servidor }); $rep = @($q.Servidores | Where-Object { $_.Reparable } | ForEach-Object { $_.Servidor }); $loc = @($q.Local | Where-Object { $_.Texto -eq 'Failed' })
+    $mal = @($q.Servidores | Where-Object { $_.Texto -eq 'Failed' } | ForEach-Object { $_.Servidor }); $rep = @($q.Servidores | Where-Object { $_.Reparable -and "$($_.Repara)" -ne 'Politica' } | ForEach-Object { $_.Servidor }); $gpo = Get-PGGpo; $pol = @($q.Servidores | Where-Object { "$($_.Repara)" -eq 'Politica' -and -not ($gpo -and $gpo.Servidores -contains $_.Servidor) } | ForEach-Object { $_.Servidor }); $loc = @($q.Local | Where-Object { $_.Texto -eq 'Failed' })
     $f = @(); if ($loc.Count) { $f += "This machine: $($loc[0].Prueba.ToLower())" }; if ($mal.Count) { $f += "$(Format-PGAppLista $mal 3) cannot be patched yet" }
-    if ($rep.Count) { return @{ Fuerte = "$(if ($f.Count) { "$($f -join '. '). " })$(Format-PGAppLista $rep 3) $(if ($rep.Count -eq 1) { 'has' } else { 'have' }) Remote Registry stopped."; Texto = 'PatchGuard can start it.'; Botones = @(, @("Repair $(if ($rep.Count -eq 1) { $rep[0] } else { "$($rep.Count) servers" })", 'reparar', $true)) } }
+    if ($rep.Count) { return @{ Fuerte = "$(if ($f.Count) { "$($f -join '. '). " })$(Format-PGAppLista $rep 3) $(if ($rep.Count -eq 1) { 'has' } else { 'have' }) something that PatchGuard can fix."; Texto = "It is: $(@($q.Servidores | Where-Object { $_.Reparable } | ForEach-Object { "$($_.Repara)" -split ',' } | Where-Object { $_ -ne 'Politica' } | Select-Object -Unique | ForEach-Object { @{ RegistroRemoto = 'the Remote Registry service'; Firewall = 'the firewall'; Espacio = 'the free space'; Acceso = 'port 445' }[$_] }) -join ', ')."; Botones = @(, @("Repair $(if ($rep.Count -eq 1) { $rep[0] } else { "$($rep.Count) servers" })", 'reparar', $true)) } }
+    if ($pol.Count) { return @{ Fuerte = "$(if ($f.Count) { "$($f -join '. '). " })Port 445 is closed on $(Format-PGAppLista $pol 3)."; Texto = 'A group policy opens it by itself in up to two hours. Open now does not wait.'; Botones = @(@('Open by policy', 'politica', $true), @('Open now', 'abrirya')) } }
     if ($f.Count) { return @{ Fuerte = "$($f -join '. ')."; Texto = 'Its row says how to fix it.' } }
+    $esp = @($q.Servidores | Where-Object { "$($_.Repara)" -eq 'Politica' } | ForEach-Object { $_.Servidor })
+    if ($esp.Count) { return @{ Fuerte = "$(Format-PGAppLista $esp 3) $(if ($esp.Count -eq 1) { 'is' } else { 'are' }) still closed."; Texto = 'The group policy takes up to two hours. PatchGuard looks every minute and says it here.'; Botones = @(@('Open now', 'abrirya', $true), @('Check', 'requisitos')) } }
     @{ Fuerte = 'Everything PatchGuard needs is there.'; Texto = "Checked $((Format-PGAppFecha $q.Fecha -Hora) -creplace '^T', 't' -creplace '^Y', 'y')." }
 }
 
@@ -856,6 +876,8 @@ function Start-PGOp {
     $script:S.Control.Parar = $false; $script:S.Aviso = $null; $script:S.LineaDe = ''; $P.Hilos = $script:S.Hilos
     $script:S.Op = @{ Nombre = $Nombre; Titulo = $Titulo; P = $P; Inicio = (Get-Date); Linea = ''; Paso = ''; Pct = $null; Al = $AlTerminar; PS = $null; H = $null; Callada = [bool]$Callada; Malos = @() }
     Write-PGApunte 'INFO' "$Titulo"
+    # While it is checking, the empty table does not ask to press Check. Set-PGDatos writes the text again at the end.
+    if ($Nombre -eq 'requisitos') { $script:S.YaAbrieron = @(); $script:C.A_Requirements.Text = 'Checking. The result appears here when it finishes.'; $script:C.A_Servidores.Text = '' }
     Update-PGBotones; Update-PGLinea
     $true
 }
@@ -886,6 +908,20 @@ function Step-PGObrero {
     Update-PGBotones; Update-PGLinea
 }
 
+# Every minute, while nothing else is running: did any of the servers that had to open port 445 open it?
+function Step-PGEspera {
+    if ($script:S.Op -or $script:S.Tras -or ($script:S.Espera -and (Get-Date) -lt $script:S.Espera)) { return }
+    $script:S.Espera = (Get-Date).AddSeconds($(if ($script:S.Demo) { 5 } else { 60 }))
+    if (-not @(Get-PGEspera | Where-Object { $_ }).Count) { return }
+    Read-PGFondo 'espera' 'Test-PGEspera' @() { param($x)
+        if (-not $x -or -not @($x.Abiertos).Count) { return }
+        $script:S.YaAbrieron = @(@($script:S.YaAbrieron) + @($x.Abiertos) | Where-Object { $_ } | Select-Object -Unique)
+        $l = Format-PGAppLista $script:S.YaAbrieron 3; Write-PGApunte 'INFO' "$l opened port 445"
+        if ($script:S.Op) { return }
+        Set-PGAviso 'green' "$l opened port 445." "$(if ($x.Quedan) { "$($x.Quedan) still waiting. " })Check what else is missing." @(, @('Check', 'requisitos', $true))
+    }
+}
+
 function Step-PGReloj {
     if (-not $script:S.Mostrada) { Show-PGAlFrente }
     $e = $null; $n = 0; $viv = @{}; $av = $null
@@ -899,7 +935,14 @@ function Step-PGReloj {
             'descarga' { $script:S.Descargas[[string]$e.Etiqueta] = $e }
             'oferta' { $script:S.Ofertas[[string]$e.Servidor] = $e }
             'previa' { $script:S.Previas[[string]$e.Servidor] = $e; if ($script:S.Dlg -and $script:S.Dlg.Previa) { & $script:S.Dlg.Previa $e } }
-            'estado' { if (-not $script:S.Refrescar) { $script:S.Refrescar = (Get-Date).AddSeconds([math]::Max(1, $script:S.Tablas.Patching.Rows.Count / 20)) } }
+            'estado' {
+                # What was being copied either starts or fails: without this it stayed in "Copying".
+                $x = if ($viv.ContainsKey([string]$e.Servidor)) { $viv[[string]$e.Servidor] } else { $script:S.Vivos[[string]$e.Servidor] }
+                if ($op -and $op.Nombre -in 'instalar', 'continuar' -and $e.Estado -in 'LAUNCHED', 'FAILED', 'DID NOT START', 'ABORTED' -and (-not $x -or $x.Estado -eq 'COPYING')) {
+                    $viv[[string]$e.Servidor] = @{ Servidor = [string]$e.Servidor; Estado = $(if ($e.Estado -eq 'LAUNCHED') { 'IN PROGRESS' } else { [string]$e.Estado }); Pct = $null; Mensaje = $(if ($e.Estado -eq 'LAUNCHED') { 'The task started' } else { [string]$e.Detalle }); Inicio = (Get-Date); DNS = ''; Job = '' }
+                }
+                if (-not $script:S.Refrescar) { $script:S.Refrescar = (Get-Date).AddSeconds([math]::Max(1, $script:S.Tablas.Patching.Rows.Count / 20)) }
+            }
             'analisis' { }
             'pregunta' { Show-PGPregunta $e }
         }
@@ -910,7 +953,8 @@ function Step-PGReloj {
     if ($op -and $viv.Count) {
         # Together: how many have finished and the mean of the others.
         $t = @($script:S.Vivos.Values); $fin = @($t | Where-Object { $_.Estado -notin 'IN PROGRESS', 'COPYING', 'REBOOTING' }).Count
-        $op.Linea = "$fin of $($t.Count) finished"; $q = @($t | ForEach-Object { if ($_.Estado -notin 'IN PROGRESS', 'COPYING', 'REBOOTING') { 100 } else { [int]$_.Pct } })
+        $tot = [math]::Max($t.Count, $(if ($op.Nombre -eq 'instalar') { @($op.P.Servidores | Where-Object { $_ }).Count } else { 0 }))
+        $op.Linea = "$fin of $tot finished"; $q = @(for ($i = $t.Count; $i -lt $tot; $i++) { 0 }) + @($t | ForEach-Object { if ($_.Estado -notin 'IN PROGRESS', 'COPYING', 'REBOOTING') { 100 } else { [int]$_.Pct } })
         $op.Pct = if ($op.Nombre -eq 'reiniciar') { [int](100 * $fin / $t.Count) } else { [int]($q | Measure-Object -Average).Average }
         Update-PGContadores
     }
@@ -919,7 +963,7 @@ function Step-PGReloj {
     }
     if ($op) { Update-PGLinea; if ($script:S.Grande -and $script:S.Vivos[$script:S.Grande.Servidor]) { Update-PGGrande $script:S.Vivos[$script:S.Grande.Servidor] $null } }
     if ($script:S.Refrescar -and (Get-Date) -ge $script:S.Refrescar -and $op) { $script:S.Refrescar = $null; $script:S.Bitacoras = @{}; Update-PGDatos }
-    Step-PGObrero; Step-PGLecturas
+    Step-PGObrero; Step-PGLecturas; Step-PGEspera
     if ($script:S.CadaReloj) { & $script:S.CadaReloj }
 }
 

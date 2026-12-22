@@ -7,6 +7,9 @@ $script:Raiz = $PSScriptRoot
 # Download and cache of .msu/.cab packages (installation from the PatchGuard server).
 Import-Module (Join-Path $PSScriptRoot 'PatchGuard.Packages.psm1') -Force -Global -DisableNameChecking
 
+# Ends the detail of a server that failed the checks BETWEEN two patches: accepting it does not finish it.
+$script:FaltaMas = ' (more patches remain)'
+
 function Initialize-PGInstalacion {
     param([string]$Ruta = $script:Raiz)
     $script:Raiz = $Ruta
@@ -27,6 +30,8 @@ function Get-PGRolManual {
     if ($Equipo.Exchange) { $r += 'Exchange' }
     if ($Equipo.SharePoint) { $r += 'SharePoint' }
     if ($Equipo.ADFS) { $r += 'AD FS' }
+    # The backup server: rebooting it in the middle of a backup cuts the job.
+    if ($Equipo.PSObject.Properties['Veeam'] -and $Equipo.Veeam) { $r += 'Veeam' }
     $r -join ', '
 }
 
@@ -735,7 +740,7 @@ function Get-PGOrdenReinicio {
     $clusters = @{}
     $lista = foreach ($e in @($Equipos)) {
         $rol = @(@(Get-PGRoles $e) + @(([string]$Roles[[string]$e.Nombre]) -split ',\s*') | Where-Object { $_ } | Select-Object -Unique)
-        $criticos = @($rol | Where-Object { $_ -in 'DC', 'SQL', 'Hyper-V', 'Cluster', 'Exchange' })
+        $criticos = @($rol | Where-Object { $_ -in 'DC', 'SQL', 'Hyper-V', 'Cluster', 'Exchange', 'Veeam' })
         $yo = Test-PGEsEstaMaquina $e.Nombre $e.DNS
         $g = if ($yo) { 'SELF' } elseif ($rol -contains 'Hyper-V') { 'HOST' } elseif ($criticos.Count) { 'ONE' } else { 'ALL' }
         $m = ''
@@ -952,7 +957,328 @@ function Invoke-PGSchtasks {
     if ($global:PGDemo) { return (Invoke-PGDemoTarea $Argumentos) }
     $ErrorActionPreference = 'Continue'
     $salida = & schtasks.exe @Argumentos 2>&1
-    [pscustomobject]@{ Codigo = $LASTEXITCODE; Salida = ($salida | Out-String).Trim() }
+    [pscustomobject]@{ Codigo = $LASTEXITCODE; Salida = (Format-PGSalidaTareas $salida) }
+}
+
+# Only what schtasks says. Windows PowerShell wraps its error output with the position in the script, which hid the real
+# error, and the warning about /ST always comes out because the hour is in the past on purpose.
+function Format-PGSalidaTareas {
+    param($Salida)
+    $l = @($Salida | ForEach-Object { if ($_ -is [Management.Automation.ErrorRecord]) { [string]$_.Exception.Message } else { [string]$_ } } | ForEach-Object { $_ -split '\r?\n' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $sin = @($l | Where-Object { $_ -notmatch '/ST\b' })
+    if ($sin.Count) { $sin -join ' ' } else { $l -join ' ' }
+}
+
+# With the firewall closed for remote tasks, Windows falls back (after a long wait) to an old way that lists tasks but
+# cannot create them as SYSTEM, and it blames the account. In that way the task folders do not exist.
+function Test-PGTareasBloqueadas {
+    param([string]$DNS)
+    if ($global:PGDemo) { $s = Read-PGDemo $DNS; return [bool]($s -and $s.PSObject.Properties['Firewall'] -and $s.Firewall) }
+    try { $s = New-Object -ComObject Schedule.Service; $s.Connect($DNS) } catch { return $false }
+    try { $null = $s.GetFolder('\Microsoft'); $false } catch { $_.Exception.GetBaseException().HResult -ne -2147024891 }
+}
+
+# This machine's address, as the server sees it.
+function Get-PGDireccionPropia {
+    param([string]$DNS)
+    $c = New-Object Net.Sockets.TcpClient
+    try { $x = $c.BeginConnect($DNS, 445, $null, $null); if (-not $x.AsyncWaitHandle.WaitOne(5000, $false) -or -not $c.Connected) { throw "port 445 of $DNS does not answer" }; $c.EndConnect($x); $ip = $c.Client.LocalEndPoint.Address; if ($ip.IsIPv4MappedToIPv6) { $ip = $ip.MapToIPv4() }; $ip.IPAddressToString -replace '%.*$' }
+    finally { $c.Close() }
+}
+
+function Invoke-PGSc {
+    param([string[]]$Argumentos)
+    $ErrorActionPreference = 'Continue'
+    $s = & sc.exe @Argumentos 2>&1
+    [pscustomobject]@{ Codigo = $LASTEXITCODE; Salida = (@($s | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ') }
+}
+
+# Servers whose firewall PatchGuard opened, to be able to leave them as they were.
+function Set-PGFirewallLista {
+    param([string]$Servidor, [string]$DNS, [switch]$Quitar)
+    $lista = Join-Path (Join-Path $script:Raiz 'Data') 'firewall.csv'
+    $q = @(@(if (Test-Path -LiteralPath $lista) { Import-Csv -LiteralPath $lista }) | Where-Object { $_.Server -ne $Servidor })
+    if (-not $Quitar) { $q += [pscustomobject]@{ Server = $Servidor; DNS = $DNS; Date = (Get-Date -Format s) } }
+    if ($q.Count) { $q | Export-Csv -LiteralPath $lista -NoTypeInformation -Encoding UTF8 } else { Remove-Item -LiteralPath $lista -Force -ErrorAction SilentlyContinue }
+}
+
+# Opens (or closes again) the firewall of a server for remote scheduled tasks, only for this machine. With the firewall closed
+# there is no task, WMI or WinRM: it goes through SMB, with a temporary service that runs Firewall-Local.ps1 once and is deleted.
+function Set-PGFirewallTareas {
+    param([string]$Servidor, [string]$DNS, [switch]$Cerrar)
+    if ($global:PGDemo) { Set-PGDemoFirewall $DNS (-not $Cerrar); Set-PGFirewallLista $Servidor $DNS -Quitar:$Cerrar; return [pscustomobject]@{ Ok = $true; Detalle = $(if ($Cerrar) { 'the rules are as they were' } else { 'open only for this machine' }) } }
+    $base = Get-PGRutaRemota $DNS; Protect-PGCarpeta $base
+    $dir = Join-Path $base '_firewall'; Protect-PGCarpeta $dir
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Firewall-Local.ps1') $dir -Force -ErrorAction Stop
+    $res = Join-Path $dir 'result.json'; Remove-Item -LiteralPath $res -Force -ErrorAction SilentlyContinue
+    $que = if ($Cerrar) { '-Cerrar' } else { "-Desde $(Get-PGDireccionPropia $DNS)" }
+    $sv = "PatchGuard_FW_$(Get-Date -Format 'yyyyMMddHHmmss')"
+    # cmd ends at once and the script goes on by itself: that is why "start" always answers with an error. What counts is result.json.
+    $bin = "C:\Windows\System32\cmd.exe /c start /b powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ProgramData\PatchGuard\_firewall\Firewall-Local.ps1 $que"
+    $c = Invoke-PGSc "\\$DNS", 'create', $sv, 'binPath=', $bin, 'start=', 'demand'
+    if ($c.Codigo -ne 0) { throw "the temporary service could not be created: $($c.Salida). An antivirus or XDR can block it; then enable the rules 'Remote Scheduled Tasks Management' on the server by hand" }
+    $r = $null
+    try {
+        [void](Invoke-PGSc "\\$DNS", 'start', $sv)
+        $t0 = Get-Date
+        while (((Get-Date) - $t0).TotalSeconds -lt 90) {
+            if (Test-Path -LiteralPath $res) { try { $r = Get-Content -LiteralPath $res -Raw -Encoding UTF8 | ConvertFrom-Json; break } catch { } }
+            Write-PGAvance ('   {0}: changing its firewall  {1}' -f $Servidor, (Format-PGReloj ((Get-Date) - $t0)))
+            Start-Sleep -Seconds 1
+        }
+    }
+    finally { Write-PGAvance -Fin; [void](Invoke-PGSc "\\$DNS", 'delete', $sv) }
+    if (-not $r) { throw 'the server did not answer in 90 s: an antivirus or XDR may have stopped it. The firewall may not have changed' }
+    if (-not $r.Ok) { throw [string]$r.Detalle }
+    Set-PGFirewallLista $Servidor $DNS -Quitar:$Cerrar
+    if (-not $Cerrar) { Start-Sleep -Seconds 2; if (Test-PGTareasBloqueadas $DNS) { throw 'the Windows rules are open, but it is still blocked: check the firewall of the antivirus, the one of the network, or a group policy' } }
+    [pscustomobject]@{ Ok = $true; Detalle = [string]$r.Detalle }
+}
+function Get-PGFirewallAbiertos { $l = Join-Path (Join-Path $script:Raiz 'Data') 'firewall.csv'; if (Test-Path -LiteralPath $l) { Import-Csv -LiteralPath $l } }
+
+#region Port 445 closed ---------------------------------------------------------------------
+
+# This machine's addresses towards a server, without needing any open port: Windows only chooses the network card, nothing is sent.
+function Get-PGDireccionesPropias {
+    param([string]$DNS)
+    $r = foreach ($ip in @([Net.Dns]::GetHostAddresses($DNS))) {
+        $s = New-Object Net.Sockets.Socket ($ip.AddressFamily, [Net.Sockets.SocketType]::Dgram, [Net.Sockets.ProtocolType]::Udp)
+        try { $s.Connect((New-Object Net.IPEndPoint ($ip, 9))); $s.LocalEndPoint.Address.IPAddressToString -replace '%.*$' } catch { } finally { $s.Close() }
+    }
+    $r = @($r | Where-Object { $_ -match '^[0-9A-Fa-f:.]+$' } | Select-Object -Unique)
+    if (-not $r.Count) { throw "this machine has no address towards $DNS" }
+    $r
+}
+
+# It runs ON the server. Its own rule, with its own name: it does not touch the ones of Windows and it is deleted by name.
+$script:Regla445 = @'
+$ErrorActionPreference = 'Stop'
+$ip = @('__IP__' -split ',')
+if (Get-NetFirewallRule -Name 'PatchGuard_445' -ErrorAction SilentlyContinue) { Set-NetFirewallRule -Name 'PatchGuard_445' -Enabled True -RemoteAddress $ip }
+else { New-NetFirewallRule -Name 'PatchGuard_445' -DisplayName 'PatchGuard: port 445, only from the machine that patches' -Direction Inbound -Protocol TCP -LocalPort 445 -RemoteAddress $ip -Action Allow | Out-Null }
+[string](Get-Service -Name LanmanServer).Status
+'@
+$script:Via445 = @{
+    WinRM = { param($DNS, $Texto) Invoke-Command -ComputerName $DNS -ScriptBlock ([scriptblock]::Create($Texto)) -SessionOption (New-PSSessionOption -OpenTimeout 20000 -OperationTimeout 60000) -ErrorAction Stop | Select-Object -Last 1 | ForEach-Object { "$_" } }
+    WMI   = { param($DNS, $Texto)
+        $c = 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Texto))
+        $o = Invoke-WmiMethod -Class Win32_Process -Name Create -ArgumentList $c -ComputerName $DNS -ErrorAction Stop
+        if ($o.ReturnValue -ne 0) { throw "Windows did not start the process (code $($o.ReturnValue))" }; 'sent' }
+}
+
+# Opens port 445 of a server, only for this machine, through WinRM or WMI. Then the scheduled tasks, if they are closed too.
+function Open-PGAcceso {
+    param([string]$Servidor, [string]$DNS)
+    if (-not (Test-PGDNSValido $DNS)) { throw "Invalid DNS name: '$DNS'" }
+    if ($global:PGDemo) { Set-PGDemoAcceso $DNS; Set-PGFirewallLista $Servidor $DNS; return [pscustomobject]@{ Ok = $true; Detalle = 'port 445 open only for this machine, through WinRM' } }
+    $texto = $script:Regla445.Replace('__IP__', (@(Get-PGDireccionesPropias $DNS) -join ',')); $por = ''; $mal = @()
+    # If the rule was no use, it is not left there.
+    $quitar = { param($Via) try { [void](Invoke-PGConReloj -Script $script:Via445[$Via] -Argumentos @($DNS, "Remove-NetFirewallRule -Name 'PatchGuard_445'") -Descripcion "${Servidor}: removing the rule again" -LimiteSeg 60) } catch { } }
+    foreach ($v in @(@('WinRM', 5985), @('WMI', 135))) {
+        if (-not (Test-PGPuerto $DNS $v[1] 3000)) { continue }
+        try {
+            $o = Invoke-PGConReloj -Script $script:Via445[$v[0]] -Argumentos @($DNS, $texto) -Descripcion "${Servidor}: opening port 445 through $($v[0])" -LimiteSeg 90
+            if ("$o" -eq 'Stopped') { & $quitar $v[0]; throw 'the "Server" service (LanmanServer) of Windows is stopped on it: without it there is no port 445' }
+            $t0 = Get-Date; while (((Get-Date) - $t0).TotalSeconds -lt 30) { if (Test-PGPuerto $DNS 445 2000) { $por = $v[0]; break }; Write-PGAvance ('   {0}: waiting for port 445  {1}' -f $Servidor, (Format-PGReloj ((Get-Date) - $t0))); Start-Sleep -Seconds 1 }
+            Write-PGAvance -Fin
+            if ($por) { Set-PGFirewallLista $Servidor $DNS; break }
+            & $quitar $v[0]
+            $mal += "$($v[0]): the Windows rule was tried, but port 445 is still closed (firewall of the network or of the antivirus)"
+        }
+        catch { if (Test-PGParar) { throw }; $mal += "$($v[0]): $($_.Exception.Message)" }
+    }
+    if (-not $por) { throw "port 445 could not be opened. $(if ($mal.Count) { $mal -join '. ' } else { 'Neither WinRM nor WMI answers' }). Use 'Open by policy' if it is in the domain" }
+    if (Test-PGTareasBloqueadas $DNS) { try { [void](Set-PGFirewallTareas $Servidor $DNS) } catch { throw "port 445 is open, but the scheduled tasks are not: $($_.Exception.Message)" } }
+    [pscustomobject]@{ Ok = $true; Detalle = "port 445 open only for this machine, through $por" }
+}
+
+# The group policy: for the servers that answer nothing. They pick it up by themselves, so no port is needed.
+$script:NombreGpo = 'PatchGuard access'
+$script:CrearGpo = {
+    param($Nombre, $Id, [string[]]$Ips, [string[]]$Equipos)
+    $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+    if (-not (Get-Module -ListAvailable -Name GroupPolicy)) {
+        if (-not (Get-Command Install-WindowsFeature -ErrorAction SilentlyContinue)) { throw 'the Group Policy tools (GPMC) are missing on this machine' }
+        if (-not (Install-WindowsFeature -Name GPMC).Success) { throw 'Windows could not install the Group Policy tools (GPMC)' }
+    }
+    Import-Module GroupPolicy; Import-Module NetSecurity
+    $d = [DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain(); $dom = $d.Name; $dc = $d.PdcRoleOwner.Name
+    # First who gets it: if a name is not there, nothing has been touched yet.
+    $van = @(foreach ($e in $Equipos) {
+        $b = New-Object DirectoryServices.DirectorySearcher ($d.GetDirectoryEntry(), "(&(objectCategory=computer)(sAMAccountName=$e`$))"); $r = $b.FindOne()
+        if ($r) { $dn = [string]$r.Properties['distinguishedname'][0]; do { $dn = $dn -replace '^(?:\\.|[^,\\])+,', '' } while ($dn -like 'CN=*'); [pscustomobject]@{ Nombre = $e; En = $dn } }
+    })
+    if (-not $van.Count) { throw "none of them is a computer of the domain $dom" }
+    $g = $null; $nueva = $false
+    if ($Id) { $g = Get-GPO -Guid $Id -Domain $dom -Server $dc -ErrorAction SilentlyContinue }
+    if (-not $g) {
+        if (Get-GPO -Name $Nombre -Domain $dom -Server $dc -ErrorAction SilentlyContinue) { throw "there is already a group policy called '$Nombre' that this PatchGuard did not create: rename it or delete it" }
+        $g = New-GPO -Name $Nombre -Domain $dom -Server $dc -Comment 'Created by PatchGuard. Opens port 445 and remote scheduled tasks, only from the machine that patches.'; $nueva = $true
+    }
+    try {
+        # Before linking it: nobody applies it except the chosen servers.
+        $todos = ((New-Object Security.Principal.SecurityIdentifier 'S-1-5-11').Translate([Security.Principal.NTAccount]).Value -split '\\')[-1]
+        [void](Set-GPPermission -Guid $g.Id -Domain $dom -Server $dc -TargetName $todos -TargetType Group -PermissionLevel GpoRead -Replace -Confirm:$false)
+        if ([string](Get-GPPermission -Guid $g.Id -Domain $dom -Server $dc -TargetName $todos -TargetType Group).Permission -ne 'GpoRead') { throw 'the policy could not be limited to the chosen servers: it was not linked' }
+        $s = Open-NetGPO -PolicyStore "$dom\$($g.DisplayName)" -DomainController $dc
+        $re = @(@{ N = 'PatchGuard_445'; D = 'PatchGuard: port 445'; P = @{ LocalPort = '445' } }, @{ N = 'PatchGuard_RPC'; D = 'PatchGuard: RPC endpoint mapper'; P = @{ LocalPort = 'RPCEPMap' } }, @{ N = 'PatchGuard_Tasks'; D = 'PatchGuard: scheduled tasks'; P = @{ LocalPort = 'RPC'; Program = '%SystemRoot%\system32\svchost.exe'; Service = 'Schedule' } })
+        foreach ($x in $re) { if (-not $nueva) { Remove-NetFirewallRule -Name $x.N -GPOSession $s -ErrorAction SilentlyContinue }; $p = $x.P; [void](New-NetFirewallRule -GPOSession $s -Name $x.N -DisplayName $x.D -Direction Inbound -Protocol TCP -RemoteAddress $Ips -Action Allow @p) }
+        Save-NetGPO -GPOSession $s
+        foreach ($v in $van) { [void](Set-GPPermission -Guid $g.Id -Domain $dom -Server $dc -TargetName $v.Nombre -TargetType Computer -PermissionLevel GpoApply -Confirm:$false) }
+        # Linked where each server is, not to the whole domain. The ones in the "Computers" container only admit the root.
+        foreach ($o in @($van | Select-Object -ExpandProperty En -Unique)) { if (-not @((Get-GPInheritance -Target $o -Domain $dom -Server $dc).GpoLinks | Where-Object { [string]$_.GpoId -eq [string]$g.Id }).Count) { [void](New-GPLink -Guid $g.Id -Target $o -LinkEnabled Yes -Domain $dom -Server $dc) } }
+    }
+    catch { $e = $_; if ($nueva) { try { Remove-GPO -Guid $g.Id -Domain $dom -Server $dc -Confirm:$false } catch { } }; throw $e }
+    @{ Id = [string]$g.Id; Dominio = $dom; Van = @($van | ForEach-Object { $_.Nombre }) }
+}
+$script:QuitarGpo = {
+    param($Id, $Dominio)
+    $ErrorActionPreference = 'Stop'; Import-Module GroupPolicy
+    $dc = [DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain().PdcRoleOwner.Name
+    # It may have been deleted by hand.
+    if (@(Get-GPO -All -Domain $Dominio -Server $dc | Where-Object { [string]$_.Id -eq $Id }).Count) { Remove-GPO -Guid $Id -Domain $Dominio -Server $dc -Confirm:$false }
+    @{ Ok = $true }
+}
+
+# Servers that will open port 445 by themselves (a policy) or because you run the command on them: they are looked at every minute.
+# Via: Policy, or Rule (the rule PatchGuard_445, which Close firewall has to be able to delete).
+function Get-PGEspera { $f = Join-Path (Join-Path $script:Raiz 'Data') 'waiting.csv'; if (Test-Path -LiteralPath $f) { Import-Csv -LiteralPath $f } }
+function Set-PGEspera {
+    param([object[]]$Agregar = @(), [string]$Via = 'Policy', [string[]]$Quitar = @(), [switch]$QuitarPoliticas)
+    $f = Join-Path (Join-Path $script:Raiz 'Data') 'waiting.csv'; $nuevos = @($Agregar | ForEach-Object { [string]$_.Servidor })
+    $q = @(Get-PGEspera | Where-Object { $_ -and $Quitar -notcontains $_.Server -and $nuevos -notcontains $_.Server -and -not ($QuitarPoliticas -and $_.Via -eq 'Policy') })
+    $q += @($Agregar | ForEach-Object { [pscustomobject]@{ Server = [string]$_.Servidor; DNS = [string]$_.DNS; Via = $Via; Date = (Get-Date -Format s) } })
+    if ($q.Count) { $q | Export-Csv -LiteralPath $f -NoTypeInformation -Encoding UTF8 } else { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+}
+# Looks at all of them at once (3 seconds at most) and takes out of the list the ones that are open.
+function Test-PGEspera {
+    $q = @(Get-PGEspera | Where-Object { $_ }); if (-not $q.Count) { return }
+    if ($global:PGDemo) { $si = @($q | Where-Object { Test-PGDemoPuerto $_.DNS 445 }) }
+    else {
+        $p = @(foreach ($x in $q) { $c = New-Object Net.Sockets.TcpClient; try { [pscustomobject]@{ X = $x; C = $c; H = $c.BeginConnect([string]$x.DNS, 445, $null, $null) } } catch { $c.Close() } })
+        $t0 = Get-Date; while (((Get-Date) - $t0).TotalSeconds -lt 3 -and @($p | Where-Object { -not $_.H.IsCompleted }).Count) { Start-Sleep -Milliseconds 100 }
+        $si = @($p | Where-Object { $_.C.Connected } | ForEach-Object { $_.X }); foreach ($x in $p) { $x.C.Close() }
+    }
+    foreach ($x in @($si | Where-Object { $_.Via -eq 'Rule' })) { Set-PGFirewallLista $x.Server $x.DNS }
+    if ($si.Count) { Set-PGEspera -Quitar @($si | ForEach-Object { $_.Server }) }
+    [pscustomobject]@{ Abiertos = @($si | ForEach-Object { [string]$_.Server }); Quedan = ($q.Count - $si.Count) }
+}
+
+# What has to be run on the server to open it right now. With the policy already created it is enough to ask for it.
+function Get-PGComandoAbrir {
+    param([object[]]$Destinos)
+    $g = Get-PGGpo; if ($g -and -not @($Destinos | Where-Object { $g.Servidores -notcontains $_.Servidor }).Count) { return [pscustomobject]@{ Via = 'Policy'; Texto = 'gpupdate /target:computer /force' } }
+    $ips = if ($global:PGDemo) { @('10.0.0.10') } else { @($Destinos | ForEach-Object { try { Get-PGDireccionesPropias $_.DNS } catch { } } | Select-Object -Unique) }
+    if (-not $ips.Count) { throw 'the address of this machine could not be read' }
+    [pscustomobject]@{ Via = 'Rule'; Texto = "powershell -NoProfile -Command `"New-NetFirewallRule -Name PatchGuard_445 -DisplayName 'PatchGuard: port 445, only from the machine that patches' -Direction Inbound -Protocol TCP -LocalPort 445 -RemoteAddress $($ips -join ',') -Action Allow`"" }
+}
+
+# Through the Hyper-V host: PowerShell Direct goes into the virtual machine without using its network, so its firewall does not matter.
+$script:PorHyperV = {
+    param([string[]]$Nombres, [pscredential]$Cred, [string]$Texto)
+    $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+    Import-Module Hyper-V
+    $kvp = @{}
+    foreach ($k in @(Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_KvpExchangeComponent -ErrorAction SilentlyContinue)) {
+        foreach ($i in @($k.GuestIntrinsicExchangeItems)) { $x = [xml]$i; if (($x.INSTANCE.PROPERTY | Where-Object { $_.NAME -eq 'Name' }).VALUE -eq 'FullyQualifiedDomainName') { $kvp[[string]$k.SystemName] = ([string]($x.INSTANCE.PROPERTY | Where-Object { $_.NAME -eq 'Data' }).VALUE).Split('.')[0] } }
+    }
+    $vms = @(Get-VM)
+    foreach ($n in $Nombres) {
+        # The name that Windows has inside; the one of the virtual machine only if Windows does not say it.
+        $v = @($vms | Where-Object { $kvp[[string]$_.Id] -eq $n }); if (-not $v.Count) { $v = @($vms | Where-Object { $_.Name -eq $n -and -not $kvp[[string]$_.Id] }) }
+        if ($v.Count -ne 1) { continue }
+        if ([string]$v[0].State -ne 'Running') { [pscustomobject]@{ Servidor = $n; Ok = $false; Detalle = "the virtual machine is not running ($($v[0].State))" }; continue }
+        try { $o = Invoke-Command -VMId $v[0].Id -Credential $Cred -ScriptBlock ([scriptblock]::Create($Texto)) -ErrorAction Stop | Select-Object -Last 1; [pscustomobject]@{ Servidor = $n; Ok = ("$o" -ne 'Stopped'); Detalle = $(if ("$o" -eq 'Stopped') { 'the "Server" service (LanmanServer) of Windows is stopped on it' } else { 'opened' }) } }
+        catch { [pscustomobject]@{ Servidor = $n; Ok = $false; Detalle = $_.Exception.Message } }
+    }
+}
+$script:PorHost = { param($DNS, $Texto, $Nombres, $Cred, $Regla) Invoke-Command -ComputerName $DNS -ScriptBlock ([scriptblock]::Create($Texto)) -ArgumentList @($Nombres, $Cred, $Regla) -SessionOption (New-PSSessionOption -OpenTimeout 20000 -OperationTimeout 180000) -ErrorAction Stop }
+
+# Hosts: Nombre, DNS, Local. The credential is only used here: it is not saved or written in any log.
+function Open-PGPorHyperV {
+    param([object[]]$Destinos, [object[]]$Hosts, [pscredential]$Cred)
+    $faltan = New-Object Collections.ArrayList; foreach ($x in $Destinos) { [void]$faltan.Add($x) }; $mal = @{}; $hm = @()
+    if ($global:PGDemo) { foreach ($x in $Destinos) { Set-PGDemoAcceso $x.DNS; Set-PGFirewallLista $x.Servidor $x.DNS; Write-PGLog "$($x.Servidor): port 445 open only for this machine, through HV01 (demo)"; [pscustomobject]@{ Servidor = $x.Servidor; Ok = $true; Detalle = 'through HV01' } }; return }
+    $regla = $script:Regla445.Replace('__IP__', (@($Destinos | ForEach-Object { try { Get-PGDireccionesPropias $_.DNS } catch { } } | Select-Object -Unique) -join ','))
+    if ($regla -match "@\(''") { throw 'the address of this machine could not be read' }
+    foreach ($h in $Hosts) {
+        if (-not $faltan.Count -or (Test-PGParar)) { break }
+        $n = [string[]]@($faltan | ForEach-Object { $_.Servidor })
+        try {
+            if (-not $h.Local -and -not (Test-PGPuerto $h.DNS 5985 3000)) { throw 'it does not answer WinRM (port 5985)' }
+            $r = @(if ($h.Local) { & $script:PorHyperV $n $Cred $regla } else { Invoke-PGConReloj -Script $script:PorHost -Argumentos @($h.DNS, $script:PorHyperV.ToString(), $n, $Cred, $regla) -Descripcion "Looking for them in the host $($h.Nombre)" -LimiteSeg 300 -Todo })
+        }
+        catch { if (Test-PGParar) { throw }; $hm += "$($h.Nombre): $($_.Exception.Message)"; Write-PGLog "Host $($h.Nombre): $($_.Exception.Message)" 'WARN'; continue }
+        foreach ($o in @($r | Where-Object { $_ -and $_.Servidor })) {
+            $x = @($faltan | Where-Object { $_.Servidor -eq $o.Servidor })[0]; if (-not $x) { continue }
+            if (-not $o.Ok) { $mal[[string]$x.Servidor] = "in the host $($h.Nombre): $($o.Detalle)"; continue }
+            $ya = $false; $t0 = Get-Date; while (((Get-Date) - $t0).TotalSeconds -lt 30) { if (Test-PGPuerto $x.DNS 445 2000) { $ya = $true; break }; Write-PGAvance ('   {0}: waiting for port 445  {1}' -f $x.Servidor, (Format-PGReloj ((Get-Date) - $t0))); Start-Sleep -Seconds 1 }
+            Write-PGAvance -Fin; $faltan.Remove($x)
+            # The rule is there in any case. If 445 opens later, it is noted down then.
+            if (-not $ya) { Set-PGEspera -Agregar @($x) -Via 'Rule'; $mal[[string]$x.Servidor] = 'the rule was created in it, but port 445 is still closed: another firewall blocks it'; continue }
+            Set-PGFirewallLista $x.Servidor $x.DNS; Set-PGEspera -Quitar @($x.Servidor); $d = "port 445 open only for this machine, through the host $($h.Nombre)"
+            if (Test-PGTareasBloqueadas $x.DNS) { try { [void](Set-PGFirewallTareas $x.Servidor $x.DNS) } catch { $mal[[string]$x.Servidor] = "$d, but not the scheduled tasks: $($_.Exception.Message)"; continue } }
+            Write-PGLog "$($x.Servidor): $d"; $mal.Remove([string]$x.Servidor); [pscustomobject]@{ Servidor = $x.Servidor; Ok = $true; Detalle = $d }
+        }
+    }
+    foreach ($x in $Destinos) {
+        $m = if ($mal.ContainsKey([string]$x.Servidor)) { $mal[[string]$x.Servidor] } elseif ($faltan.Contains($x)) { "it was not found in $(@($Hosts | ForEach-Object { $_.Nombre }) -join ', ')$(if ($hm.Count) { ". $($hm -join '. ')" })" } else { continue }
+        Write-PGLog "$($x.Servidor): $m" 'WARN'; [pscustomobject]@{ Servidor = $x.Servidor; Ok = $false; Detalle = $m }
+    }
+}
+
+function Get-PGGpo { $f = Join-Path (Join-Path $script:Raiz 'Data') 'gpo.json'; if (Test-Path -LiteralPath $f) { try { Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json } catch { } } }
+
+# Creates the policy, or adds servers to the one that PatchGuard already had. $Destinos: Servidor, DNS.
+function New-PGGpo {
+    param([object[]]$Destinos)
+    $a = Get-PGGpo; $ya = @(if ($a) { $a.Servidores })
+    $ips = @(@(if ($a) { $a.Desde }) + @($Destinos | ForEach-Object { try { Get-PGDireccionesPropias $_.DNS } catch { } }) | Where-Object { $_ } | Select-Object -Unique)
+    if ($global:PGDemo) { foreach ($x in $Destinos) { Set-PGDemoAcceso $x.DNS -Politica }; $r = @{ Id = 'demo'; Dominio = 'client.local'; Van = @($Destinos | ForEach-Object { $_.Servidor }) } }
+    else {
+        if (-not $ips.Count) { throw 'the address of this machine could not be read' }
+        $r = Invoke-PGConReloj -Script $script:CrearGpo -Argumentos @($script:NombreGpo, $(if ($a) { $a.Id } else { '' }), [string[]]$ips, [string[]]@($Destinos | ForEach-Object { $_.Servidor })) -Descripcion 'Creating the group policy' -LimiteSeg 600
+        if (-not $r -or -not $r.Id) { throw 'the group policy was not confirmed' }
+    }
+    [pscustomobject]@{ Id = $r.Id; Nombre = $script:NombreGpo; Dominio = $r.Dominio; Desde = $ips; Fecha = (Get-Date -Format s); Servidores = @($ya + @($r.Van) | Select-Object -Unique) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path (Join-Path $script:Raiz 'Data') 'gpo.json') -Encoding UTF8
+    Set-PGEspera -Agregar @($Destinos | Where-Object { $r.Van -contains $_.Servidor }) -Via 'Policy'
+    [pscustomobject]@{ Ok = $true; Van = @($r.Van); No = @($Destinos | ForEach-Object { $_.Servidor } | Where-Object { $r.Van -notcontains $_ }) }
+}
+function Remove-PGGpo {
+    $a = Get-PGGpo; if (-not $a) { return }
+    if (-not $global:PGDemo) { [void](Invoke-PGConReloj -Script $script:QuitarGpo -Argumentos @([string]$a.Id, [string]$a.Dominio) -Descripcion 'Deleting the group policy' -LimiteSeg 300) }
+    Remove-Item -LiteralPath (Join-Path (Join-Path $script:Raiz 'Data') 'gpo.json') -Force
+    Set-PGEspera -QuitarPoliticas
+    [pscustomobject]@{ Ok = $true; Detalle = "the group policy '$($a.Nombre)' was deleted: the servers drop it by themselves in up to two hours" }
+}
+
+#endregion
+
+# Frees space on C: of a server: only the Windows Update download cache, which Windows downloads again if it needs it.
+function Clear-PGEspacio {
+    param([string]$Servidor, [string]$DNS)
+    if ($global:PGDemo) { return (Clear-PGDemoEspacio $DNS) }
+    if (-not (Test-PGDNSValido $DNS)) { throw "Invalid DNS name: '$DNS'" }
+    if (Get-PGTrabajoActivo $DNS) { throw 'something is being installed on it: wait for it to finish' }
+    $base = Get-PGRutaRemota $DNS; $antes = Get-PGLibreGB $base
+    $dir = "\\$DNS\C`$\Windows\SoftwareDistribution\Download"
+    if (-not (Test-Path -LiteralPath $dir)) { throw 'the Windows Update cache was not found' }
+    if ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$dir is a link: it is not touched" }
+    $corria = (Invoke-PGSc "\\$DNS", 'query', 'wuauserv').Salida -match 'RUNNING'
+    if ($corria) { [void](Invoke-PGSc "\\$DNS", 'stop', 'wuauserv'); Start-Sleep -Seconds 5 }
+    try {
+        $todo = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue); $k = 0; $t0 = Get-Date
+        foreach ($x in $todo) {
+            if (Test-PGParar) { break }
+            $k++; Write-PGAvance ('   {0}: emptying the Windows Update cache, {1} of {2}  {3}' -f $Servidor, $k, $todo.Count, (Format-PGReloj ((Get-Date) - $t0)))
+            # What is in use stays there.
+            if ($x.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            Remove-Item -LiteralPath $x.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    finally { Write-PGAvance -Fin; if ($corria) { [void](Invoke-PGSc "\\$DNS", 'start', 'wuauserv') } }
+    $desp = Get-PGLibreGB $base
+    [pscustomobject]@{ Ok = $true; Antes = $antes; Libre = $desp; Detalle = "it had $antes GB free and now it has $desp GB" }
 }
 
 function Get-PGEstadoRemoto {
@@ -1040,7 +1366,7 @@ function New-PGJobRemoto {
         $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\PatchGuard\$Job\Install-Local.ps1"
         # /ST 00:00 has already passed: the task does not fire by itself, only with /Run.
         $c = Invoke-PGSchtasks '/Create', '/S', $DNS, '/TN', $tn, '/TR', $tr, '/SC', 'ONCE', '/ST', '00:00', '/RU', 'SYSTEM', '/RL', 'HIGHEST', '/F'
-        if ($c.Codigo -ne 0) { throw "schtasks /Create: $($c.Salida)" }
+        if ($c.Codigo -ne 0) { throw $(if (Test-PGTareasBloqueadas $DNS) { "The firewall of the server blocks remote scheduled tasks. PatchGuard can open it only for this machine. Nothing was installed" } else { "schtasks /Create: $($c.Salida)" }) }
         $c = Invoke-PGSchtasks '/Run', '/S', $DNS, '/TN', $tn
         if ($c.Codigo -ne 0) { throw "schtasks /Run: $($c.Salida)" }
     }
@@ -1154,7 +1480,7 @@ function Start-PGTrabajo {
 
     # Live check: the plan may be stale.
     $eq = Get-PGInventarioEquipo ([pscustomobject]@{ Nombre = $f.Servidor; DNS = $f.DNS; EsDC = ($f.Rol -match '\bDC\b') })
-    if (-not $eq.Build -or $eq.Error) { Write-PGLog "$($f.Servidor): skipped, incomplete inventory. $($eq.Error)" 'WARN'; return }
+    if (-not $eq.Build -or $eq.Error) { Write-PGLog "$($f.Servidor): skipped, $(if ($eq.Error -match 'not allowed|denied|unauthorized') { "$env:USERDOMAIN\$env:USERNAME does not have administrator permission on this server. If it is a Domain Admin, check on the server that Domain Admins is in its local Administrators group" } else { "incomplete inventory. $($eq.Error)" })" 'WARN'; return }
     if ($eq.Build -ne $f.Build) { Write-PGLog "$($f.Servidor): skipped, the build is no longer $($f.Build)" 'WARN'; return }
     if (-not $Buscar) {
         $rol = Get-PGRolManual $eq
@@ -1673,6 +1999,10 @@ function Get-PGNoAlcanzado {
     param($Equipo, [string]$Objetivos)
     foreach ($par in $Objetivos.Split(';')) {
         $comp, $obj = $par.Split('=')
+        if ($comp -like 'SQL *') {
+            $in = $comp -replace '^SQL\s+\d{4}\s+', ''
+            if (@($Equipo.SQL | Where-Object { $_.Instancia -ieq $in -and $_.PSObject.Properties['Deshabilitada'] -and $_.Deshabilitada }).Count) { Write-PGLog "$($Equipo.Nombre): the service of $comp is disabled: it is not patched" 'WARN'; continue }
+        }
         $actual = if ($comp -eq 'Windows') { ConvertTo-PGVersion "10.0.$($Equipo.Build).$($Equipo.UBR)" }
                   elseif ($comp -eq '.NET 3.5') { $Equipo.NivelNET35 }
                   elseif ($comp -like 'SQL *') { $in = $comp -replace '^SQL\s+\d{4}\s+', ''; (@($Equipo.SQL | Where-Object { $_.Instancia -ieq $in }) | Select-Object -First 1).Version }
@@ -1806,6 +2136,10 @@ function Test-PGPlan {
                 Set-PGEstado $reg 'REBOOT PENDING' "Reboot and verify again.$(Get-PGMotivoNoReinicio $reg.DNS $reg.Inicio) $($remoto.Mensaje)"; continue
             }
             if ($remoto.Estado -eq 'PRE-REBOOT') {
+                # The first patch is in: what worked must still work before going on with the next one.
+                $sv = Test-PGServicios $reg.Servidor $reg.DNS $reg.Plan $Config
+                if ($sv.Estado -eq 'SERVICES DOWN') { Set-PGEstado $reg 'SERVICES DOWN' "Build $($eq.Build).$($eq.UBR) is correct, but $($sv.Detalle)$script:FaltaMas"; continue }
+                Write-PGLog "$($reg.Servidor): $($sv.Detalle)"
                 # Windows Update stays paused until the rest is installed.
                 Set-PGEstado $reg 'READY TO CONTINUE' "Reboot done. Install this server again: $($remoto.Mensaje)"; continue
             }
@@ -1849,6 +2183,7 @@ function Get-PGServiciosCaidos { param([string]$Plan) @(Get-PGPorVerificar -Plan
 function Confirm-PGServicios {
     param([string[]]$Servidores)
     foreach ($reg in @(Get-PGServiciosCaidos | Where-Object { $Servidores -contains $_.Servidor })) {
+        if ([string]$reg.Detalle -like "*$script:FaltaMas") { Set-PGEstado $reg 'READY TO CONTINUE' "Accepted by hand by $env:USERNAME. Install this server again: more patches remain"; continue }
         Remove-PGTrabajoRemoto $reg.DNS $reg.Job
         Remove-PGPaquetesRemotos $reg.DNS
         Set-PGEstado $reg 'VERIFIED' "Accepted by hand by $env:USERNAME. $($reg.Detalle)"
@@ -1911,7 +2246,7 @@ function Invoke-PGRollback {
 
 #endregion
 
-Export-ModuleMember -Function Get-PGUltimoAlcance, Show-PGAnalisis, Initialize-PGInstalacion, New-PGPlan, Get-PGUltimoPlan, Get-PGAprobados, Get-PGPasos, Test-PGOferta, Set-PGAprobacionAuto, Show-PGResumenAnillos, Get-PGManuales, Get-PGManualesInfo, Get-PGNoManualesInfo, Move-PGAManual, Test-PGObjetivoSospechoso, Get-PGPorContinuar, Resume-PGPlan, Get-PGFilasInstalables, Get-PGPaquetesNecesarios, Invoke-PGDescargaPaquetes,
+Export-ModuleMember -Function Get-PGEspera, Set-PGEspera, Test-PGEspera, Get-PGComandoAbrir, Open-PGPorHyperV, Open-PGAcceso, New-PGGpo, Remove-PGGpo, Get-PGGpo, Set-PGFirewallTareas, Get-PGFirewallAbiertos, Clear-PGEspacio, Get-PGUltimoAlcance, Show-PGAnalisis, Initialize-PGInstalacion, New-PGPlan, Get-PGUltimoPlan, Get-PGAprobados, Get-PGPasos, Test-PGOferta, Set-PGAprobacionAuto, Show-PGResumenAnillos, Get-PGManuales, Get-PGManualesInfo, Get-PGNoManualesInfo, Move-PGAManual, Test-PGObjetivoSospechoso, Get-PGPorContinuar, Resume-PGPlan, Get-PGFilasInstalables, Get-PGPaquetesNecesarios, Invoke-PGDescargaPaquetes,
     Get-PGEstado, Install-PGPlan, Test-PGPlan, Restore-PGWindowsUpdate, Show-PGAlertaReinicio, Test-PGDNSValido, Get-PGReinicioPendiente, Convert-PGFechaHora, Get-PGReinicios, New-PGTareaReinicio, Remove-PGTareaReinicio, Get-PGFallidos, Get-PGDiferidos, Set-PGDiferido,
     Get-PGPorVerificar, Get-PGServiciosCaidos, Confirm-PGServicios, Get-PGRollbackInfo, Get-PGPuntoRemoto, Invoke-PGRollback, Get-PGValidacionConfig, Get-PGUltimoRegistro, Get-PGTablero,
     Get-PGFallasPrevias, Get-PGPruebasPropias, Get-PGBloqueoAnillo, Test-PGReinicioLocal, Test-PGEsEstaMaquina, Get-PGHostFisico, Get-PGOrdenReinicio, Send-PGReinicio, Invoke-PGReinicioAhora, Get-PGFilasInstalables, Get-PGEstadoRemoto, Get-PGRutaRemota, Get-PGPunto, Get-PGRolManual

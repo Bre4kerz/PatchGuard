@@ -341,6 +341,7 @@ function Get-PGInstanciasSQL {
                     Id        = $id
                     Edicion   = Get-PGValor $Hklm "$base\$id\Setup" 'Edition'
                     Version   = ConvertTo-PGVersion $pl
+                    Deshabilitada = ((Get-PGValor $Hklm "SYSTEM\CurrentControlSet\Services\$(if ($inst -eq 'MSSQLSERVER') { 'MSSQLSERVER' } else { "MSSQL`$$inst" })" 'Start') -eq 4)
                 }
             }
         }
@@ -368,7 +369,7 @@ function Get-PGInventarioEquipo {
         SO = ''; Build = ''; UBR = 0
         NET4 = ''; NivelNET4 = $null; NET35 = $false; NivelNET35 = $null
         IIS = $false; ASPNET = $false; HyperV = $false; SQL = @()
-        ADFS = $false; SharePoint = $false; Exchange = $false; ExchangeVersion = $null
+        ADFS = $false; Veeam = $false; SharePoint = $false; Exchange = $false; ExchangeVersion = $null
         RRAS = $false; DNSServer = $false; ISCSI = $false; OpenSSH = $false
         Cluster = $false; ClusterNombre = ''
         ReinicioPendiente = $false; UltimoArranque = $null; Error = ''
@@ -411,6 +412,7 @@ function Get-PGInventarioEquipo {
 
         # Roles: detected by an installed, non-disabled service, or by the setup registry key.
         $inv.ADFS    = Test-PGServicio $hklm 'adfssrv'
+        $inv.Veeam   = Test-PGServicio $hklm 'VeeamBackupSvc'
         $inv.RRAS    = Test-PGServicio $hklm 'RemoteAccess'
         $inv.DNSServer = Test-PGServicio $hklm 'DNS'
         $inv.OpenSSH = Test-PGServicio $hklm 'sshd'
@@ -1165,6 +1167,8 @@ function Get-PGEvaluacionBase {
             $b = if ($bs) { if ($esCU) { $bs.CU } else { $bs.GDR } }
             $r = New-PGResultado $e "SQL $anio $($q.Instancia)" $q.Version $filas $(if ($b) { ConvertTo-PGVersion $b[0] }) $(if ($b) { $b[1] }) $false
             if (-not $anio -or $mayor -le 13) { $r.Estado = 'UNSUPPORTED'; $r.Prioridad = 'Medium' }
+            # Its service is disabled: nobody uses it, and the SQL setup can fail because it cannot start it.
+            elseif ($r.Estado -eq 'OUTDATED' -and $q.PSObject.Properties['Deshabilitada'] -and $q.Deshabilitada) { $r.Estado = 'REVIEW'; $r.Prioridad = 'Medium'; $r.Detalle = 'The service of this instance is disabled: it is not patched. Enable it to patch it, or uninstall it' }
             $r
         }
     }
@@ -1186,6 +1190,7 @@ function Get-PGRoles {
     if ($Equipo.Exchange) { $r += 'Exchange' }
     if ($Equipo.SharePoint) { $r += 'SharePoint' }
     if ($Equipo.ADFS) { $r += 'AD FS' }
+    if ($Equipo.PSObject.Properties['Veeam'] -and $Equipo.Veeam) { $r += 'Veeam' }
     if ($Equipo.DNSServer) { $r += 'DNS' }
     if ($Equipo.RRAS) { $r += 'RRAS' }
     if ($Equipo.ISCSI) { $r += 'iSCSI' }
@@ -1300,7 +1305,7 @@ function Show-PGVigilancia {
 
     Write-Host ''
     Write-Host 'Active roles in the domain' -ForegroundColor Cyan
-    $roles = foreach ($rol in 'DC', 'IIS', 'ASP.NET', 'SQL', 'Hyper-V', 'Cluster', 'Exchange', 'SharePoint', 'AD FS', 'DNS', 'RRAS', 'iSCSI', 'OpenSSH') {
+    $roles = foreach ($rol in 'DC', 'IIS', 'ASP.NET', 'SQL', 'Hyper-V', 'Cluster', 'Exchange', 'SharePoint', 'AD FS', 'Veeam', 'DNS', 'RRAS', 'iSCSI', 'OpenSSH') {
         $g = @($inv | Where-Object { @(Get-PGRoles $_) -contains $rol })
         [pscustomobject]@{ Role = $rol; Servers = $g.Count; Machines = (@($g | Select-Object -First 8 | ForEach-Object { $_.Nombre }) -join ', ') }
     }

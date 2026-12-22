@@ -182,6 +182,14 @@ function Get-PGSondasReales {
             $c = New-Object Net.Sockets.TcpClient
             try { $x = $c.BeginConnect($dns, $puerto, $null, $null); if ($x.AsyncWaitHandle.WaitOne($ms, $false) -and $c.Connected) { @{ Ok = $true; Detalle = "port $puerto open" } } else { @{ Ok = $false; Detalle = "port $puerto closed or filtered" } } }
             catch { @{ Ok = $false; Detalle = $_.Exception.Message } } finally { $c.Close() } }
+        # Only when 445 is closed: is it on, and when did it last sign in to Active Directory?
+        Vida     = { param($dns, $nombre)
+            $v = @{ Ping = $false; Vecino = $false; Ultimo = $null }
+            try { $v.Ping = [bool](Test-Connection -ComputerName $dns -Count 1 -Quiet -ErrorAction Stop) } catch { }
+            # In the same network, a machine that is on answers ARP even if its firewall closes everything.
+            try { $ip = @([Net.Dns]::GetHostAddresses($dns) | ForEach-Object { $_.IPAddressToString }); $v.Vecino = [bool]@(Get-NetNeighbor -IPAddress $ip -ErrorAction Stop | Where-Object { [string]$_.State -eq 'Reachable' }).Count } catch { }
+            try { $r = ([adsisearcher]"(&(objectCategory=computer)(sAMAccountName=$nombre`$))").FindOne(); if ($r -and $r.Properties['lastlogontimestamp'].Count) { $v.Ultimo = [datetime]::FromFileTime([long]$r.Properties['lastlogontimestamp'][0]) } } catch { }
+            $v }
         Registro = { param($dns)
             try {
                 $k = [Microsoft.Win32.RegistryKey]::OpenRemoteBaseKey('LocalMachine', $dns)
@@ -196,10 +204,35 @@ function Get-PGSondasReales {
             catch { @{ Ok = $false; Detalle = $_.Exception.Message } } }
         Tareas   = { param($dns)
             try {
-                $s = & schtasks.exe /Query /S $dns /FO CSV /NH 2>&1
-                if ($LASTEXITCODE -eq 0) { @{ Ok = $true; Detalle = 'can query scheduled tasks' } } else { @{ Ok = $false; Detalle = (($s | Out-String).Trim() -replace '\s+', ' ') } }
+                $s = New-Object -ComObject Schedule.Service; $s.Connect($dns)
+                # If the firewall blocks it, Connect still works through an old way that cannot create the task: there the folders do not exist.
+                try { $null = $s.GetFolder('\Microsoft'); @{ Ok = $true; Detalle = 'can create scheduled tasks' } }
+                catch { if ($_.Exception.GetBaseException().HResult -eq -2147024891) { throw }; @{ Ok = $false; Detalle = 'blocked by the firewall of the server'; Firewall = $true } }
             } catch { @{ Ok = $false; Detalle = $_.Exception.Message } } }
     }
+}
+
+# Port 445 closed: what else answers decides how it can be opened, or whether the server is still there.
+function Get-PGCaso445 {
+    param([string]$Nombre, [string]$DNS, [bool]$P135, [string]$Detalle, [int]$TimeoutMs, $Sondas)
+    $sin = @{ Detalle = $Detalle; Solucion = 'Open TCP 445 to the server (Windows or network firewall).'; Reparar = '' }
+    if (-not $Sondas.Vida) { return $sin }
+    $rm = [bool](& $Sondas.Tcp $DNS 5985 $TimeoutMs).Ok; $rdp = [bool](& $Sondas.Tcp $DNS 3389 $TimeoutMs).Ok
+    $v = & $Sondas.Vida $DNS $Nombre
+    $oye = @(if ($rm) { 'WinRM' }; if ($P135) { 'RPC' }; if ($rdp) { 'Remote Desktop' }; if ($v.Ping) { 'ping' })
+    $ult = if ($v.Ultimo) { "last sign-in to the domain: $(([datetime]$v.Ultimo).ToString('yyyy-MM-dd'))" } else { '' }
+    $dominio = [bool]$v.Ultimo
+    if ($rm -or $P135) { return @{ Detalle = "$Detalle; it answers $($oye -join ', ')"; Solucion = "Repair opens it through $(if ($rm) { 'WinRM' } else { 'WMI' }), only for this machine."; Reparar = 'Acceso' } }
+    if ($oye.Count -or $v.Vecino) {
+        $d = "$Detalle; $(if ($oye.Count) { "it answers $($oye -join ', ')" } else { 'it is on, but it answers nothing' })"
+        if ($dominio) { return @{ Detalle = $d; Solucion = 'It is on. Open by policy opens it with a group policy, only for this machine.'; Reparar = 'Politica' } }
+        return @{ Detalle = $d; Solucion = 'It is on. Open TCP 445 on its firewall, only for this machine.'; Reparar = '' }
+    }
+    $d = "nothing answers$(if ($ult) { "; $ult" })"
+    # Windows updates that date every 9 to 14 days: 45 days without it is not a delay.
+    if ($dominio -and ((Get-Date) - [datetime]$v.Ultimo).TotalDays -gt 45) { return @{ Detalle = $d; Solucion = "Off or retired: $ult. If it no longer exists, use Exclude in Inventory."; Reparar = '' } }
+    if ($dominio) { return @{ Detalle = $d; Solucion = "Check that it is on ($ult). If it is, use Open by policy."; Reparar = 'Politica' } }
+    @{ Detalle = $d; Solucion = 'It is off, or a firewall closes everything. Check that it is on.'; Reparar = '' }
 }
 
 # One server: DNS, ports 445 and 135, remote registry, write to C$, space and scheduled tasks.
@@ -219,9 +252,9 @@ function Test-PGRequisitosServidor {
     if ($dnsOk) {
         $x = & $Sondas.Tcp $dns 445 $TimeoutMs
         $p445 = [bool]$x.Ok
-        if ($x.Ok) { & $add 'SMB 445' 'OK' $x.Detalle '' } else { & $add 'SMB 445' 'FAILED' $x.Detalle 'Open TCP 445 to the server (Windows or network firewall).' }
-        $x = & $Sondas.Tcp $dns 135 $TimeoutMs
+        $r445 = $x; $x = & $Sondas.Tcp $dns 135 $TimeoutMs
         $p135 = [bool]$x.Ok
+        if ($p445) { & $add 'SMB 445' 'OK' $r445.Detalle '' } else { $c = Get-PGCaso445 $nombre $dns $p135 $r445.Detalle $TimeoutMs $Sondas; & $add 'SMB 445' 'FAILED' $c.Detalle $c.Solucion $c.Reparar }
         if ($x.Ok) { & $add 'RPC 135' 'OK' $x.Detalle '' } else { & $add 'RPC 135' 'FAILED' $x.Detalle 'Open TCP 135 and the dynamic RPC ports (rules "Remote Scheduled Tasks Management / WMI").' }
     }
     else { & $omitir 'SMB 445' 'the name does not resolve'; & $omitir 'RPC 135' 'the name does not resolve' }
@@ -230,7 +263,7 @@ function Test-PGRequisitosServidor {
         $x = & $Sondas.Registro $dns
         if ($x.Ok) { & $add 'Remote registry' 'OK' $x.Detalle '' } else { & $add 'Remote registry' 'FAILED' $x.Detalle 'Start the "Remote Registry" service (RemoteRegistry) and use an administrator account of the server.' 'RegistroRemoto' }
         $x = & $Sondas.Escritura $dns
-        if ($x.Ok) { & $add 'Write to C$' 'OK' $x.Detalle '' } else { & $add 'Write to C$' 'FAILED' $x.Detalle 'Administrator permission on the C$ share is missing or blocked (remote UAC, firewall).' }
+        if ($x.Ok) { & $add 'Write to C$' 'OK' $x.Detalle '' } else { & $add 'Write to C$' 'FAILED' $x.Detalle "This account signs in but is not an administrator there. Check on the server that Domain Admins is in its local Administrators group." }
     }
     else { & $omitir 'Remote registry' 'no SMB 445'; & $omitir 'Write to C$' 'no SMB 445' }
 
@@ -238,12 +271,12 @@ function Test-PGRequisitosServidor {
         $x = & $Sondas.Disco $dns
         if ($x.Ok) {
             $est = if ($x.GB -ne $null -and [double]$x.GB -lt $MinGB) { 'WARN' } else { 'OK' }
-            $sol = if ($est -eq 'WARN') { "Less than $MinGB GB free: free up space before installing." } else { '' }
-            & $add 'Space on C:' $est $x.Detalle $sol
+            $sol = if ($est -eq 'WARN') { "Less than $MinGB GB free. Repair empties the Windows Update cache." } else { '' }
+            & $add 'Space on C:' $est $x.Detalle $sol $(if ($est -eq 'WARN') { 'Espacio' })
         }
         else { & $add 'Space on C:' 'WARN' $x.Detalle 'Could not be read through WMI; PatchGuard checks it again when installing.' }
         $x = & $Sondas.Tareas $dns
-        if ($x.Ok) { & $add 'Remote scheduled tasks' 'OK' $x.Detalle '' } else { & $add 'Remote scheduled tasks' 'FAILED' $x.Detalle 'Without this the installation cannot be launched: check RPC and administrator permissions.' }
+        if ($x.Ok) { & $add 'Remote scheduled tasks' 'OK' $x.Detalle '' } else { & $add 'Remote scheduled tasks' 'FAILED' $x.Detalle $(if ($x.Firewall) { 'Repair opens it, only for this machine. By hand: the firewall rules "Remote Scheduled Tasks Management" of the server.' } else { 'Without this the installation cannot be launched: check RPC and administrator permissions.' }) $(if ($x.Firewall) { 'Firewall' }) }
     }
     else { & $omitir 'Space on C:' 'no RPC 135'; & $omitir 'Remote scheduled tasks' 'no RPC 135' }
     @($r)
@@ -265,7 +298,7 @@ function Write-PGReqLinea {
 
 # Runs a block in the background showing a clock (never a frozen screen). Returns what the block emits.
 function Invoke-PGConReloj {
-    param([scriptblock]$Script, [object[]]$Argumentos = @(), [string]$Descripcion = 'working', [int]$LimiteSeg = 600)
+    param([scriptblock]$Script, [object[]]$Argumentos = @(), [string]$Descripcion = 'working', [int]$LimiteSeg = 600, [switch]$Todo)
     $ini = Get-Date; $tick = 0
     $job = Start-Job -ScriptBlock $Script -ArgumentList $Argumentos
     try {
@@ -276,7 +309,7 @@ function Invoke-PGConReloj {
             if (((Get-Date) - $ini).TotalSeconds -gt $LimiteSeg) { Stop-Job -Job $job; throw "Did not finish in $LimiteSeg s: $Descripcion" }
         }
         Write-PGAvance -Fin
-        @(Receive-Job -Job $job -ErrorAction Stop) | Select-Object -Last 1
+        $r = @(Receive-Job -Job $job -ErrorAction Stop); if ($Todo) { $r } else { $r | Select-Object -Last 1 }
     }
     finally { Write-PGAvance -Fin; Remove-Job -Job $job -Force -ErrorAction SilentlyContinue }
 }
@@ -325,12 +358,15 @@ function Get-PGAccionesReparacion {
 function Invoke-PGReparaciones {
     param($Resultados, [object[]]$Servidores = @(), [switch]$SinPreguntar, $Acciones)
     if (-not $Acciones) { $Acciones = Get-PGAccionesReparacion }
-    $items = @($Resultados | Where-Object { $_.Reparar -and $_.Estado -ne 'OK' } | Sort-Object Reparar, Grupo -Unique)
+    $items = @($Resultados | Where-Object { $_.Reparar -and $_.Reparar -ne 'Politica' -and $_.Estado -ne 'OK' } | Sort-Object Reparar, Grupo -Unique)
     if (-not $items.Count) { return $false }
     $desc = @{
         ModuloAD       = 'install the Active Directory module (RSAT-AD-PowerShell). It only adds tools: it does not turn the machine into a DC nor reboot.'
         TLS12          = 'enable TLS 1.2 by default in .NET (registry change on this machine, recommended by Microsoft).'
         RegistroRemoto = 'start the "Remote Registry" service and leave it on manual startup.'
+        Firewall       = 'open the Windows firewall of the server for remote scheduled tasks, only for this machine.'
+        Acceso         = 'open port 445 of the server through WinRM or WMI, only for this machine.'
+        Espacio        = 'empty the Windows Update download cache of the server to free up space.'
     }
     Write-Host ''
     Write-Host ' CAN BE FIXED HERE:' -ForegroundColor Cyan
@@ -345,11 +381,11 @@ function Invoke-PGReparaciones {
             $sv = @($Servidores | Where-Object { [string]$_.Nombre -eq $i.Grupo })[0]
             if ($sv -and $sv.DNS) { $dns = [string]$sv.DNS }
             $args2 = if ($i.Reparar -eq 'RegistroRemoto') { @($dns) } else { @() }
-            $x = Invoke-PGConReloj -Script $Acciones[$i.Reparar] -Argumentos $args2 -Descripcion ("Repairing $etq")
-            if ($x -and $x.Ok) { Write-Host ('  [ OK ] {0}  {1}' -f $etq, $x.Detalle) -ForegroundColor Green; $cambio = $true }
+            $x = if ($i.Reparar -eq 'Acceso') { Open-PGAcceso $i.Grupo $dns } elseif ($i.Reparar -eq 'Firewall') { Set-PGFirewallTareas $i.Grupo $dns } elseif ($i.Reparar -eq 'Espacio') { Clear-PGEspacio $i.Grupo $dns } else { Invoke-PGConReloj -Script $Acciones[$i.Reparar] -Argumentos $args2 -Descripcion ("Repairing $etq") }
+            if ($x -and $x.Ok) { Write-Host ('  [ OK ] {0}  {1}' -f $etq, $x.Detalle) -ForegroundColor Green; Write-PGLog "$($i.Grupo): repaired, $($x.Detalle)"; $cambio = $true }
             else { Write-Host ('  [FAIL] {0}  the action was not confirmed' -f $etq) -ForegroundColor Red }
         }
-        catch { Write-Host ('  [FAIL] {0}  {1}' -f $etq, $_.Exception.Message) -ForegroundColor Red }
+        catch { Write-Host ('  [FAIL] {0}  {1}' -f $etq, $_.Exception.Message) -ForegroundColor Red; Write-PGLog "$($i.Grupo): it could not be repaired. $($_.Exception.Message)" 'WARN' }
     }
     $cambio
 }

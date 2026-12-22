@@ -32,6 +32,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Your settings do not come in the download, only their first version (defaults): copying a new version on top keeps yours.
+# Without permission to write here it is done after asking for administrator; the demo does not need it.
+foreach ($f in 'config.json', 'checks.json', 'vigilancia.json') {
+    $de = Join-Path (Join-Path $PSScriptRoot 'defaults') $f; $en = Join-Path $PSScriptRoot $f
+    if (-not (Test-Path -LiteralPath $en) -and (Test-Path -LiteralPath $de)) { try { Copy-Item -LiteralPath $de $en } catch { } }
+}
 Import-Module (Join-Path $PSScriptRoot 'PatchGuard.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'PatchGuard.Install.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'PatchGuard.UI.psm1') -Force

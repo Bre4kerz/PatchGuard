@@ -104,6 +104,10 @@ function Invoke-PGAccion {
         'requisitoslocal' { [void](Start-PGOp 'requisitos' @{} 'Checking this machine' { }) }
         'requisitosuno' { Show-PGDlgUno }
         'reparar' { Show-PGDlgReparar }
+        'arreglar' { Show-PGDlgArreglar }
+        'politica' { Show-PGDlgPolitica }
+        'abrirya' { Show-PGDlgAbrirYa }
+        'cerrarfirewall' { Show-PGDlgCerrarFw }
         'ajustes' { Show-PGDlgAjustes }
         'exportar' { Export-PGTablaCsv }
     }
@@ -292,8 +296,8 @@ function Start-PGInstalar {
 # After installing: what did not start has no record, so it is said here.
 function Show-PGResultado {
     param([string[]]$Servidores)
-    $no = @($script:S.Registro | Select-Object -Skip $script:S.Desde | Where-Object { $_.Nivel -eq 'WARN' -and $_.Texto -match '^([^:]+): (skipped|not started)' } | ForEach-Object { $_.Texto } | Select-Object -Unique)
-    if ($no.Count) { Show-PGDialogo -Titulo "$($no.Count) server$(if ($no.Count -ne 1) { 's were' } else { ' was' }) not installed" -Cuerpo @($no | ForEach-Object { New-PGParrafo $_ '18,10,18,0' }) -Botones @(@{ Texto = 'Close'; Principal = $true; Accion = { Close-PGDialogo } }) }
+    $no = @($script:S.Registro | Select-Object -Skip $script:S.Desde | Where-Object { $_.Nivel -eq 'WARN' -and $_.Texto -match '^([^:]+): (skipped|not started|FAILED (?!REBOOT)|DID NOT START|ABORTED)' } | ForEach-Object { $_.Texto -replace '^([^:]+): (FAILED|DID NOT START|ABORTED) ', '$1: ' } | Select-Object -Unique)
+    if ($no.Count) { Show-PGDialogo -Titulo "$($no.Count) server$(if ($no.Count -ne 1) { 's were' } else { ' was' }) not installed" -Cuerpo @((New-PGRodillo $(& { $f = New-Object Windows.Controls.StackPanel; foreach ($x in $no) { [void]$f.Children.Add((New-PGParrafo $x '18,10,18,0')) }; $f }) 380)) -Botones $(if (@(Get-PGArreglables).Count) { @(@{ Texto = 'Close'; Accion = { Close-PGDialogo } }, @{ Texto = 'Fix and install'; Principal = $true; Accion = { Close-PGDialogo; Show-PGDlgArreglar } }) } else { , @{ Texto = 'Close'; Principal = $true; Accion = { Close-PGDialogo } } }) }
 }
 
 function Show-PGDlgContinuar {
@@ -436,7 +440,7 @@ function Update-PGReinicio {
     foreach ($x in @($ord | Where-Object { $_.Grupo -in 'ONE', 'HOST', 'SELF' })) {
         if (-not $con -and @($x.Criticos).Count) { Set-PGTexto $r.Filas[$x.Servidor].Texto (, @('amber', 'Left out: needs the backup confirmation')); continue }
         $paso++; $van2 += $x
-        Set-PGTexto $r.Filas[$x.Servidor].Texto "Step $paso, $(switch ($x.Grupo) { 'HOST' { 'alone. All its virtual machines stop' } 'SELF' { 'this machine, the last one. PatchGuard closes' } default { if ($x.Roles -contains 'DC') { 'alone, waits for Active Directory to answer' } elseif ($x.Roles -contains 'Cluster') { 'alone. PatchGuard does not move its roles: drain it before' } else { 'alone, when the previous ones are back' } } })"
+        Set-PGTexto $r.Filas[$x.Servidor].Texto "Step $paso, $(switch ($x.Grupo) { 'HOST' { 'alone. All its virtual machines stop' } 'SELF' { 'this machine, the last one. PatchGuard closes' } default { if ($x.Roles -contains 'DC') { 'alone, waits for Active Directory to answer' } elseif ($x.Roles -contains 'Cluster') { 'alone. PatchGuard does not move its roles: drain it before' } elseif ($x.Roles -contains 'Veeam') { 'alone. Check first that no backup is running' } else { 'alone, when the previous ones are back' } } })"
     }
     foreach ($x in @($ord | Where-Object { $_.Grupo -eq 'OUT' })) { Set-PGTexto $r.Filas[$x.Servidor].Texto (, @('amber', "Left out: $($x.Motivo)")) }
     $r.Van = $van2; $n = $van2.Count; $d.Botones.si.Content = if ($n) { "Reboot $n server$(if ($n -ne 1) { 's' })" } else { 'Reboot' }; $d.Botones.si.IsEnabled = $n -gt 0 -and -not $script:S.Op
@@ -500,10 +504,116 @@ function Show-PGDlgUno {
     $t = New-PGCampo '' 420; $t.Margin = '18,8,18,6'
     Show-PGDialogo -Titulo 'Check a server' -Ancho 600 -Mas @{ Campo = $t; Foco = $t } -Cuerpo @((New-PGParrafo 'Name, IP address or DNS name. It does not change anything in it, and it does not need to be in the inventory.'), $t) -Botones @(@{ Texto = 'Cancel'; Accion = { Close-PGDialogo } }, @{ Texto = 'Check'; Principal = $true; Accion = { $n = $script:S.Dlg.Campo.Text.Trim(); if (-not (Test-PGDNSValido $n)) { return }; $s = Get-PGSrv ($n.Split('.')[0].ToUpper()); Close-PGDialogo; [void](Start-PGOp 'requisitos' @{ Servidores = @([pscustomobject]@{ Nombre = $(if ($n -match '^[\d.]+$') { $n } else { $n.Split('.')[0].ToUpper() }); DNS = $(if ($s) { $s.DNS } else { $n }); Anillo = '' }) } "Checking $n" { }) } })
 }
+$script:TxFirewall = "Opens its Windows firewall for remote scheduled tasks, only for this machine. Close firewall (Requirements) leaves it as it was."
+$script:TxAcceso = 'Opens its port 445 through WinRM or WMI, and remote scheduled tasks if they are closed, only for this machine. Close firewall leaves it as it was.'
+$script:TxEspacio = 'Empties its Windows Update download cache. Windows downloads again what it needs. Nothing else is deleted.'
+
+# What stopped the installation is fixed and the installation starts again, in one click.
+function Show-PGDlgArreglar {
+    $q = @(Get-PGArreglables); if (-not $q.Count) { Show-PGMensaje 'Nothing to fix' 'What failed cannot be fixed from here: its detail says why.'; return }
+    $an = @{}; foreach ($x in $script:S.Datos.Filas) { if ($x.Accion -eq 'Install') { $an[[string]$x.Servidor] = [string]$x.Anillo } }
+    $man = @($q | Where-Object { $an[$_.Servidor] -eq 'MANUAL' } | ForEach-Object { $_.Servidor })
+    $cu = @((New-PGRejilla @('1*', '4*') @('Server', 'What it does') @($q | ForEach-Object { , @(@('b', $_.Servidor), $(if ($_.Que -eq 'Firewall') { $script:TxFirewall } else { $script:TxEspacio })) })), (New-PGParrafo 'Then it installs again the ones that are ready. It does not reboot any of them.' '18,12,18,4'))
+    $res = $null; if ($man.Count) { $res = New-PGMarca "I have a recent, reviewed backup of $(Format-PGAppLista $man)" $false '18,10,18,4'; $res.Add_Click({ $script:S.Dlg.Botones.si.IsEnabled = [bool]$script:S.Dlg.Respaldo.IsChecked }); $cu += $res }
+    $script:S.Ar = @{ Q = $q; An = $an }
+    Show-PGDialogo -Titulo 'Fix and install' -Cuerpo $cu -Ancho 760 -Mas @{ Respaldo = $res } -Botones @(@{ Texto = 'Cancel'; Accion = { Close-PGDialogo } }, @{ Texto = 'Only fix'; Accion = { $script:S.Ar.Solo = $true; Start-PGArreglar } }, @{ Texto = 'Fix and install'; Nombre = 'si'; Principal = $true; Activo = (-not $man.Count); Accion = { $script:S.Ar.Solo = $false; Start-PGArreglar } })
+}
+function Start-PGArreglar {
+    Close-PGDialogo; $script:S.Desde = $script:S.Registro.Count
+    [void](Start-PGOp 'arreglar' @{ Items = $script:S.Ar.Q } "Fixing $(Format-PGAppLista @($script:S.Ar.Q | ForEach-Object { $_.Servidor }) 3)" {
+        param($r, $e) if ($e) { return }
+        $r = @($r | Where-Object { $_ -and $_.PSObject.Properties['Detalle'] }); $si = @($r | Where-Object { $_.Ok } | ForEach-Object { $_.Servidor }); $no = @($r | Where-Object { -not $_.Ok })
+        $script:S.Ar.No = $no
+        if ($script:S.Ar.Solo -or -not $si.Count) { if ($no.Count) { Show-PGNoArreglado } else { Set-PGAviso 'green' "$(Format-PGAppLista $si 3) $(if ($si.Count -eq 1) { 'is' } else { 'are' }) ready." 'Install again when you want.' @(, @('Install manual', 'manual', $true)) }; return }
+        # One installation per ring and source: each one goes with what was chosen for it.
+        $script:S.Ar.Cola = New-Object Collections.Queue
+        foreach ($g in @($script:S.Ar.Q | Where-Object { $si -contains $_.Servidor } | Group-Object { "$($script:S.Ar.An[$_.Servidor])|$($_.Origen)" })) { $script:S.Ar.Cola.Enqueue(@{ Anillo = $script:S.Ar.An[$g.Group[0].Servidor]; Origen = $g.Group[0].Origen; Van = @($g.Group | ForEach-Object { $_.Servidor }) }) }
+        $script:S.Ar.Todos = $si; Start-PGCuandoLibre { Start-PGArregloSiguiente }
+    } -Exclusiva)
+}
+function Start-PGArregloSiguiente {
+    if (-not $script:S.Ar.Cola.Count) { Show-PGResultado $script:S.Ar.Todos; return }
+    $x = $script:S.Ar.Cola.Dequeue()
+    [void](Start-PGOp 'instalar' @{ Plan = $script:S.Datos.Plan; Anillo = $x.Anillo; Servidores = $x.Van; Origen = $x.Origen; Simular = $false; Mover = @() } "Installing $(Format-PGAppLista $x.Van 3)" { param($r, $e) if ($e) { return }; Start-PGCuandoLibre { Start-PGArregloSiguiente } } -Exclusiva)
+}
+function Show-PGNoArreglado { $no = $script:S.Ar.No; Show-PGDialogo -Titulo "$(Format-PGAppLista @($no | ForEach-Object { $_.Servidor }) 3) could not be fixed" -Cuerpo @($no | ForEach-Object { New-PGParrafo @(@('b', "$($_.Servidor)  "), $_.Detalle) '18,10,18,0' }) -Botones @(@{ Texto = 'Close'; Principal = $true; Accion = { Close-PGDialogo } }) }
+
+# Servers that answer nothing PatchGuard can use: they open the port by themselves, when they read the group policy.
+function Show-PGDlgPolitica {
+    $q = @(Get-PGCerrados445); if (-not $q.Count) { Show-PGMensaje 'Nothing to open' 'No server of the domain has port 445 closed.'; return }
+    $gp = Get-PGGpo; $script:S.Pol = @(); $filas = @(foreach ($x in $q) {
+        $m = New-PGMarca $null (-not ($gp -and $gp.Servidores -contains $x.Grupo)) '0'; $m.VerticalAlignment = 'Center'
+        $s = Get-PGSrv $x.Grupo; $script:S.Pol += @{ Marca = $m; Servidor = [string]$x.Grupo; DNS = $(if ($s -and $s.DNS) { [string]$s.DNS } else { [string]$x.Grupo }) }
+        $m.Add_Click({ $script:S.Dlg.Botones.si.IsEnabled = [bool]@($script:S.Pol | Where-Object { $_.Marca.IsChecked }).Count })
+        , @($m, @('b', $x.Grupo), $(if ($gp -and $gp.Servidores -contains $x.Grupo) { 'It already has the policy' } else { ([string]$x.Detalle -replace '^port 445 closed or filtered; ', '') -creplace '^([a-z])', { $_.Value.ToUpper() } }))
+    })
+    $cu = @((New-PGParrafo @('Creates the group policy ', @('b', 'PatchGuard access'), ' in the domain. It opens port 445 and remote scheduled tasks, only from this machine and only on the servers you check.')), (New-PGRodillo (New-PGRejilla @(44, '1*', '3*') @('', 'Server', 'What was found') $filas) 330),
+        (New-PGParrafo 'Each server picks it up by itself in up to two hours, without rebooting. PatchGuard looks every minute and tells you which ones opened. A server that is off picks it up when it starts.'), (New-PGParrafo (, @('d', 'It needs a Domain Admin account. If this machine does not have the Group Policy tools, they are installed (no reboot). Close firewall deletes the policy.'))))
+    Show-PGDialogo -Titulo 'Open port 445 by group policy' -Cuerpo $cu -Ancho 760 -Botones @(@{ Texto = 'Cancel'; Accion = { Close-PGDialogo } }, @{ Texto = 'Create policy'; Nombre = 'si'; Principal = $true; Activo = [bool]@($script:S.Pol | Where-Object { $_.Marca.IsChecked }).Count; Accion = {
+        $d = @($script:S.Pol | Where-Object { $_.Marca.IsChecked } | ForEach-Object { [pscustomobject]@{ Servidor = $_.Servidor; DNS = $_.DNS } }); Close-PGDialogo
+        [void](Start-PGOp 'politica' @{ Destinos = $d } 'Creating the group policy' { param($r, $e) if ($e) { return }
+            $o = @($r | Where-Object { $_ -and $_.PSObject.Properties['Van'] })[0]; if (-not $o) { return }
+            Set-PGAviso 'green' "The group policy is ready for $(Format-PGAppLista @($o.Van) 3)." "It takes up to two hours. PatchGuard looks every minute and says it here.$(if (@($o.No).Count) { " Not in the domain: $(Format-PGAppLista @($o.No) 3)." })" @(, @('Open now', 'abrirya', $true)) } -Exclusiva) } })
+}
+
+# Without waiting for the policy: you go in through Remote Desktop or the antivirus console, or PatchGuard goes in through the Hyper-V host.
+function Show-PGDlgAbrirYa {
+    $q = @(Get-PGCerrados445); if (-not $q.Count) { Show-PGMensaje 'Nothing to open' 'No server of the domain has port 445 closed.'; return }
+    $script:S.Ya = @($q | ForEach-Object { $s = Get-PGSrv $_.Grupo; [pscustomobject]@{ Servidor = [string]$_.Grupo; DNS = $(if ($s -and $s.DNS) { [string]$s.DNS } else { [string]$_.Grupo }); RDP = ([string]$_.Detalle -like '*Remote Desktop*') } })
+    try { $script:S.YaCmd = Get-PGComandoAbrir $script:S.Ya } catch { Show-PGMensaje 'It cannot be prepared' $_.Exception.Message; return }
+    $script:S.YaHosts = @(Get-PGHostsHyperV)
+    $filas = @(foreach ($x in $script:S.Ya) { $b = if ($x.RDP) { $y = New-PGBoton 'Remote Desktop' { param($o) Start-PGRdp ([string]$o.Tag) } -Dato $x.Servidor; $y.HorizontalAlignment = 'Left'; $y.Margin = '16,3,4,3'; $y } else { , @('d', 'It does not answer') }; , @(@('b', $x.Servidor), $b) })
+    $c = New-PGCampo $script:S.YaCmd.Texto; $c.IsReadOnly = $true; $c.Margin = '18,4,18,4'; $n = New-PGParrafo '' '18,6,18,0'
+    $cu = @((New-PGParrafo 'Run this command on each server, as administrator. It opens at once and does not reboot. With the console of an antivirus that runs commands, it can go to all of them together.'), $c, (New-PGRodillo (New-PGRejilla @('1*', '2*') @('Server', 'Go in and paste it') $filas -Alto 36) 300),
+        (New-PGParrafo $(if ($script:S.YaHosts.Count) { "Through Hyper-V does it by itself on the ones that are virtual machines of $(Format-PGAppLista @($script:S.YaHosts | ForEach-Object { $_.Nombre }) 4)." } else { 'No Hyper-V host was found in the inventory.' })), $n)
+    $bo = @(@{ Texto = 'Close'; Accion = { Close-PGDialogo } }, @{ Texto = 'Copy command'; Nombre = 'copiar'; Principal = (-not $script:S.YaHosts.Count); Accion = { if (Copy-PGComando) { Set-PGEspera -Agregar $script:S.Ya -Via $script:S.YaCmd.Via; $script:S.Espera = $null; $script:S.Dlg.Nota.Text = 'Copied. PatchGuard looks every minute and tells you which ones opened.' } } })
+    if ($script:S.YaHosts.Count) { $bo += @{ Texto = 'Through Hyper-V'; Principal = $true; Accion = { Show-PGDlgHyperV } } }
+    Show-PGDialogo -Titulo 'Open port 445 now' -Cuerpo $cu -Ancho 720 -Mas @{ Nota = $n } -Botones $bo
+}
+# The clipboard can be busy (a Remote Desktop session uses it too): the command stays on screen to copy it by hand.
+function Copy-PGComando { try { [Windows.Clipboard]::SetDataObject([string]$script:S.YaCmd.Texto, $true); $true } catch { $script:S.Dlg.Nota.Text = 'The clipboard is busy. Select the command and copy it with Ctrl+C.'; $false } }
+function Start-PGRdp {
+    param([string]$Servidor)
+    $x = @($script:S.Ya | Where-Object { $_.Servidor -eq $Servidor })[0]; if (-not $x -or -not (Test-PGDNSValido $x.DNS)) { return }
+    $ok = Copy-PGComando; Set-PGEspera -Agregar @($x) -Via $script:S.YaCmd.Via; $script:S.Espera = $null
+    if (-not $script:S.Demo) { try { Start-Process mstsc.exe "/v:$($x.DNS)" } catch { $script:S.Dlg.Nota.Text = "Remote Desktop did not open: $($_.Exception.Message)"; return } }
+    if ($ok) { $script:S.Dlg.Nota.Text = "The command is copied. In ${Servidor}, paste it in a console opened as administrator." }
+}
+# Hosts of the inventory, this machine if it is one, and the one where this machine lives.
+function Get-PGHostsHyperV {
+    $h = @($script:S.Datos.Analisis.Servidores | Where-Object { $_ -and "$($_.Roles)" -match 'Hyper-V' -and -not $_.Error } | ForEach-Object { [pscustomobject]@{ Nombre = [string]$_.Nombre; DNS = [string]$_.DNS; Local = [bool](Test-PGEsEstaMaquina $_.Nombre $_.DNS) } })
+    $f = [string](Get-PGHostFisico); if ($f -and @($h | ForEach-Object { $_.Nombre }) -notcontains $f) { $h += [pscustomobject]@{ Nombre = $f; DNS = $f; Local = $false } }
+    $h
+}
+function Show-PGDlgHyperV {
+    $u = New-PGCampo "$env:USERDOMAIN\$env:USERNAME" 320; $u.Margin = '18,2,18,4'; $p = New-Object Windows.Controls.PasswordBox; $p.Width = 320; $p.HorizontalAlignment = 'Left'; $p.Margin = '18,2,18,4'
+    $p.Add_PasswordChanged({ $script:S.Dlg.Botones.si.IsEnabled = $script:S.Dlg.Clave.SecurePassword.Length -gt 0 })
+    Show-PGDialogo -Titulo 'Open through Hyper-V' -Ancho 620 -Mas @{ Usuario = $u; Clave = $p; Foco = $p } -Cuerpo @((New-PGParrafo "It looks for $(Format-PGAppLista @($script:S.Ya | ForEach-Object { $_.Servidor }) 6) in $(Format-PGAppLista @($script:S.YaHosts | ForEach-Object { $_.Nombre }) 4) and opens port 445 from inside, only for this machine. It does not reboot."), (New-PGSub 'Account that is an administrator inside the virtual machines'), $u, (New-PGSub 'Password'), $p,
+        (New-PGParrafo (, @('d', 'It is used once and it is not saved. The host and the virtual machine need Windows Server 2016 or later.')))) -Botones @(@{ Texto = 'Cancel'; Accion = { Close-PGDialogo } }, @{ Texto = 'Open port 445'; Nombre = 'si'; Principal = $true; Activo = $false; Accion = {
+        $us = $script:S.Dlg.Usuario.Text.Trim(); if (-not $us) { return }
+        $c = New-Object pscredential ($us, $script:S.Dlg.Clave.SecurePassword.Copy()); $script:S.Dlg.Clave.Clear(); Close-PGDialogo
+        [void](Start-PGOp 'hyperv' @{ Destinos = $script:S.Ya; Hosts = $script:S.YaHosts; Cred = $c } 'Opening port 445 through Hyper-V' { param($r, $e) if ($e) { return }
+            $r = @($r | Where-Object { $_ -and $_.PSObject.Properties['Detalle'] }); $si = @($r | Where-Object { $_.Ok } | ForEach-Object { $_.Servidor }); $no = @($r | Where-Object { -not $_.Ok })
+            if ($si.Count) { Set-PGAviso 'green' "$(Format-PGAppLista $si 3) opened port 445." 'Check what else is missing.' @(, @('Check', 'requisitos', $true)) }
+            if ($no.Count) { $script:S.Ar = @{ No = $no }; Show-PGNoArreglado } } -Exclusiva) } })
+}
+
+function Show-PGDlgCerrarFw {
+    $q = @(Get-PGFirewallAbiertos); $gp = Get-PGGpo; if (-not $q.Count -and -not $gp) { Show-PGMensaje 'Nothing to close' 'PatchGuard has not opened the firewall of any server.'; return }
+    Show-PGDialogo -Titulo 'Close the firewall again?' -Ancho 600 -Cuerpo (@(@($(if ($q.Count) { New-PGParrafo @('The rules go back to how they were in ', @('b', (Format-PGAppLista @($q | ForEach-Object { $_.Server }) 8)), '.') }), $(if ($gp) { New-PGParrafo @('The group policy ', @('b', $gp.Nombre), " is deleted: $(Format-PGAppLista @($gp.Servidores) 8).") }) ) | Where-Object { $_ }) + @((New-PGParrafo (, @('d', 'Do it when nothing is left to install or verify: PatchGuard needs them open for that.'))))) -Botones @(@{ Texto = 'Cancel'; Accion = { Close-PGDialogo } }, @{ Texto = 'Close firewall'; Principal = $true; Accion = { Close-PGDialogo; [void](Start-PGOp 'cerrarfirewall' @{} 'Closing the firewall again' { param($r, $e) if ($e) { return }; $no = @($r | Where-Object { $_ -and $_.PSObject.Properties['Ok'] -and -not $_.Ok }); if ($no.Count) { $script:S.Ar = @{ No = $no }; Show-PGNoArreglado } else { Set-PGAviso 'green' $(if (@($r | Where-Object { $_ -and $_.PSObject.Properties['Servidor'] -and $_.Servidor -eq 'Group policy' }).Count) { 'The group policy was deleted.' } else { 'The firewall is as it was.' }) $(if (@($r | Where-Object { $_ -and $_.PSObject.Properties['Servidor'] -and $_.Servidor -eq 'Group policy' }).Count) { 'Its servers close the port by themselves in up to two hours.' } else { '' }) } } -Exclusiva) } })
+}
+
+# Opened from a temporary profile: Windows deletes this folder, with the plan and the records, when signing out.
+function Show-PGDlgMudar {
+    $d = 'C:\PatchGuard'; if (Test-Path -LiteralPath $d) { $d = "C:\PatchGuard_$(Get-Date -Format 'yyyyMMdd_HHmm')" }; $script:S.Destino = $d
+    Show-PGDialogo -Titulo 'Windows will delete this folder' -Ancho 640 -Cuerpo @((New-PGParrafo 'Windows signed you in with a temporary profile and PatchGuard is inside it. When you sign out it is deleted, with the plan and the record of what was installed.'), (New-PGParrafo @('It can be copied to ', @('b', $d), ' and opened from there.'))) -Botones @(@{ Texto = 'Not now'; Accion = { Close-PGDialogo } }, @{ Texto = 'Copy and open it there'; Principal = $true; Accion = { Close-PGDialogo; [void](Start-PGOp 'mudar' @{ Destino = $script:S.Destino } "Copying PatchGuard to $($script:S.Destino)" { param($r, $e) if ($e) { return }
+        Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile', '-WindowStyle', 'Minimized', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f (Join-Path $script:S.Destino 'Start-PatchGuard.ps1'))) -WorkingDirectory $script:S.Destino; $script:S.Salir = $true; $script:W.Close() } -Exclusiva) } })
+}
+
 function Show-PGDlgReparar {
-    $q = @($script:S.Requisitos.Crudo | Where-Object { $_.Reparar -and $_.Estado -ne 'OK' }); if (-not $q.Count) { Show-PGMensaje 'Nothing to repair' 'What is failing cannot be fixed from here: its row says what to do.'; return }
-    $tx = @{ ModuloAD = 'Installs the Active Directory module (RSAT). It only adds tools: it does not reboot and does not change the role of this machine.'; TLS12 = 'Turns on TLS 1.2 by default in .NET (a registry change on this machine, recommended by Microsoft).'; RegistroRemoto = 'Starts the Remote Registry service and leaves it on manual startup.' }
-    Show-PGDialogo -Titulo 'Repair' -Cuerpo @((New-PGParrafo 'This is what PatchGuard can fix from here:'), (New-PGRejilla @('1*', '4*') @('Where', 'What it does') @($q | ForEach-Object { , @(@('b', $_.Grupo), $tx[[string]$_.Reparar]) }))) -Botones @(@{ Texto = 'Cancel'; Accion = { Close-PGDialogo } }, @{ Texto = 'Repair'; Principal = $true; Accion = { Close-PGDialogo; [void](Start-PGOp 'reparar' @{} 'Repairing and checking again' { } -Exclusiva) } })
+    $q = @(Get-PGReparables); if (-not $q.Count) { Show-PGMensaje 'Nothing to repair' 'What is failing cannot be fixed from here: its row says what to do.'; return }
+    $tx = @{ ModuloAD = 'Installs the Active Directory module (RSAT). It only adds tools: it does not reboot and does not change the role of this machine.'; TLS12 = 'Turns on TLS 1.2 by default in .NET (a registry change on this machine, recommended by Microsoft).'; RegistroRemoto = 'Starts the Remote Registry service and leaves it on manual startup.'; Firewall = $script:TxFirewall; Acceso = $script:TxAcceso; Espacio = $script:TxEspacio }
+    Show-PGDialogo -Titulo 'Repair' -Cuerpo @((New-PGParrafo 'This is what PatchGuard can fix from here:'), (New-PGRejilla @('1*', '4*') @('Where', 'What it does') @($q | ForEach-Object { , @(@('b', $_.Grupo), $tx[[string]$_.Reparar]) }))) -Botones @(@{ Texto = 'Cancel'; Accion = { Close-PGDialogo } }, @{ Texto = 'Repair'; Principal = $true; Accion = { Close-PGDialogo; $script:S.Abre = @(Get-PGReparables | Where-Object { $_.Reparar -eq 'Acceso' } | ForEach-Object { [string]$_.Grupo }); [void](Start-PGOp 'reparar' @{} 'Repairing and checking again' { param($r, $e) if ($e -or -not $script:S.Abre.Count) { return }; $ab = @(Get-PGFirewallAbiertos | ForEach-Object { $_.Server }); $si = @($script:S.Abre | Where-Object { $ab -contains $_ }); if ($si.Count) { Set-PGAviso 'green' "PatchGuard can now reach $(Format-PGAppLista $si 3)." 'Analyze to see what they are missing.' @(, @('Analyze', 'analizar', $true)) } } -Exclusiva) } })
 }
 
 function Show-PGDlgAjustes {

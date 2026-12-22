@@ -14,8 +14,9 @@ function New-PGDemo {
     param([string]$Origen, [string]$Raiz)
     if (Test-Path -LiteralPath $Raiz) { Remove-Item -LiteralPath $Raiz -Recurse -Force -ErrorAction SilentlyContinue }
     foreach ($d in 'Data', 'Plans', 'Packages', 'Logs', 'Reports', 'servers') { New-Item (Join-Path $Raiz $d) -ItemType Directory -Force | Out-Null }
-    foreach ($f in 'vigilancia.json', 'soporte.json', 'prerequisitos.json', 'checks.json', 'Install-Local.ps1', 'Health-Local.ps1', 'Reboot-Local.ps1') { Copy-Item -LiteralPath (Join-Path $Origen $f) $Raiz -Force }
-    $cfg = Get-Content -LiteralPath (Join-Path $Origen 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $de = { param($f) $p = Join-Path $Origen $f; if (Test-Path -LiteralPath $p) { $p } else { Join-Path (Join-Path $Origen 'defaults') $f } }
+    foreach ($f in 'vigilancia.json', 'soporte.json', 'prerequisitos.json', 'checks.json', 'Install-Local.ps1', 'Health-Local.ps1', 'Reboot-Local.ps1') { Copy-Item -LiteralPath (& $de $f) $Raiz -Force }
+    $cfg = Get-Content -LiteralPath (& $de 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $cfg.Cliente = 'Demo'; $cfg.Excluir = @(); $cfg.ESU = @()
     $cfg.Correo = [pscustomobject]@{ Habilitado = $false; Servidor = 'smtp.client.local'; Puerto = 25; De = 'patchguard@client.local'; Para = @('support@client.local') }
     $cfg.Instalacion.EsperaRegresoMin = 5
@@ -28,8 +29,8 @@ function New-PGDemo {
         [pscustomobject]$s | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $dir 'server.json') -Encoding UTF8 }
     & $n 'WEB01' 20348 5210 '4.8.4770.0' @('IIS', 'ASP.NET') 58 @{}
     & $n 'WEB02' 20348 5210 '4.8.4770.0' @('IIS', 'ASP.NET') 58 @{ Web = 'HTTP 503' }
-    & $n 'WEB03' 20348 5440 '4.8.4813.0' @('IIS', 'ASP.NET') 31 @{}
-    & $n 'SQL01' 20348 4900 '4.8.4813.0' @('SQL') 121 @{ SQL = @(@{ Instancia = 'SALES'; Edicion = 'Standard'; Version = '16.0.1180.1' }, @{ Instancia = 'REPORTS'; Edicion = 'Standard'; Version = '16.0.1230.4' }) }
+    & $n 'WEB03' 20348 5440 '4.8.4813.0' @('IIS', 'ASP.NET') 31 @{ Firewall = $true }
+    & $n 'SQL01' 20348 4900 '4.8.4813.0' @('SQL') 121 @{ SQL = @(@{ Instancia = 'SALES'; Edicion = 'Standard'; Version = '16.0.1180.1' }, @{ Instancia = 'REPORTS'; Edicion = 'Standard'; Version = '16.0.1230.4' }, @{ Instancia = 'OLDAPP'; Edicion = 'Express'; Version = '16.0.1180.1'; Deshabilitada = $true }); GB = 7.5 }
     & $n 'HV01' 17763 9010 '4.8.4813.0' @('Hyper-V') 93 @{}
     & $n 'FS01' 17763 9320 '4.8.4813.0' @() 30 @{}
     & $n 'APP01' 17763 9320 '4.8.4813.0' @('IIS') 30 @{ Rompe = $true }
@@ -38,7 +39,7 @@ function New-PGDemo {
     & $n 'DC01' 20348 5440 '4.8.4813.0' @('DC', 'DNS') 30 @{}
     & $n 'DC02' 20348 5440 '4.8.4813.0' @('DC', 'DNS') 29 @{ Registro = $false }
     & $n 'OLD01' 9600 22000 '4.7.3930.0' @() 282 @{}
-    & $n 'BKP01' 17763 9625 '4.8.4813.0' @() 5 @{ Acceso = $false }
+    & $n 'BKP01' 17763 9625 '4.8.4813.0' @() 5 @{ Acceso = $false; Abre = @(3389) }
     & $n 'FS02' 20348 6019 '4.8.4813.0' @() 4 @{}
     & $n 'LIC01' 17763 9625 '4.8.4813.0' @() 4 @{}
 }
@@ -50,14 +51,14 @@ function Get-PGDemoEquipo {
     $s = Read-PGDemo ([string]$Servidor.DNS)
     if (-not $s) { $s = Read-PGDemo "$(([string]$Servidor.Nombre).ToLower()).client.local" }
     $o = [ordered]@{ Nombre = [string]$Servidor.Nombre; DNS = [string]$Servidor.DNS; EsDC = $false; UltimoLogon = (Get-Date).AddDays(-1); Ping = $true; SMB = $false; WinRM = $false; SO = ''; Build = ''; UBR = 0; NET4 = ''; NivelNET4 = $null; NET35 = $false; NivelNET35 = $null
-        IIS = $false; ASPNET = $false; HyperV = $false; SQL = @(); ADFS = $false; SharePoint = $false; Exchange = $false; ExchangeVersion = $null; RRAS = $false; DNSServer = $false; ISCSI = $false; OpenSSH = $false; Cluster = $false; ClusterNombre = ''; ReinicioPendiente = $false; UltimoArranque = $null; Error = 'No SMB access (port 445)' }
+        IIS = $false; ASPNET = $false; HyperV = $false; SQL = @(); ADFS = $false; Veeam = $false; SharePoint = $false; Exchange = $false; ExchangeVersion = $null; RRAS = $false; DNSServer = $false; ISCSI = $false; OpenSSH = $false; Cluster = $false; ClusterNombre = ''; ReinicioPendiente = $false; UltimoArranque = $null; Error = 'No SMB access (port 445)' }
     if (-not $s -or -not $s.Acceso -or $s.Reinicia) { return [pscustomobject]$o }
     $r = @($s.Roles)
     $o.Nombre = $s.Nombre; $o.DNS = $s.DNS; $o.SMB = $true; $o.WinRM = $s.Nombre -notin 'WEB02', 'WEB03', 'OLD01'; $o.Error = ''; $o.Build = [string]$s.Build; $o.UBR = [int]$s.UBR
     $o.SO = @{ '20348' = 'Windows Server 2022 Standard'; '17763' = 'Windows Server 2019 Standard'; '14393' = 'Windows Server 2016 Standard'; '9600' = 'Windows Server 2012 R2 Standard' }[[string]$s.Build]
     $o.NET4 = if ($s.Build -eq '9600') { '4.7.2' } else { '4.8' }; $o.NivelNET4 = [version]$s.Net
     $o.EsDC = $r -contains 'DC'; $o.DNSServer = $r -contains 'DNS'; $o.IIS = $r -contains 'IIS'; $o.ASPNET = $r -contains 'ASP.NET'; $o.HyperV = $r -contains 'Hyper-V'
-    $o.SQL = @($s.SQL | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Instancia = $_.Instancia; Edicion = $_.Edicion; Version = [version]$_.Version } })
+    $o.SQL = @($s.SQL | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Instancia = $_.Instancia; Edicion = $_.Edicion; Version = [version]$_.Version; Deshabilitada = [bool]($_.PSObject.Properties['Deshabilitada'] -and $_.Deshabilitada) } })
     $o.ReinicioPendiente = [bool]$s.Pendiente; $o.UltimoArranque = [datetime]$s.Arranque
     [pscustomobject]$o
 }
@@ -103,7 +104,7 @@ function Enable-PGDemo {
         'Protect-PGCarpeta' = { param([string]$Ruta) New-Item $Ruta -ItemType Directory -Force | Out-Null }
         'Clear-PGAjenos' = { param([string]$Ruta, [string]$Servidor) }
         'Test-PGPropietario' = { $true }
-        'Get-PGLibreGB' = { param([string]$Ruta) 148 }
+        'Get-PGLibreGB' = { param([string]$Unc) $s = Read-PGDemo (Split-Path (Split-Path $Unc -Parent) -Leaf); if ($s) { [double]$s.GB } else { 148 } }
         'Test-PGAlcanceCatalogo' = { param($Config, [int]$Seg) [pscustomobject]@{ Ok = $true; Motivo = ''; Sitio = 'demo' } }
         'Sync-PGPaquetes' = { param([string]$Raiz, $Necesarios, $Config) $i = 0; $l = @($Necesarios)
             foreach ($n in $l) { $i++; if (Test-PGParar) { Write-PGLog "$($n.Etiqueta): not downloaded, you pressed Stop" 'WARN'; continue }
@@ -134,6 +135,7 @@ function Enable-PGDemo {
 function Invoke-PGDemoTarea {
     param([string[]]$Argumentos)
     $a = @($Argumentos); $dns = $a[[array]::IndexOf($a, '/S') + 1]; $tn = $a[[array]::IndexOf($a, '/TN') + 1]
+    if ($a[0] -eq '/Create') { $s = Read-PGDemo $dns; if ($s -and $s.PSObject.Properties['Firewall'] -and $s.Firewall) { Start-Sleep -Milliseconds 900; return [pscustomobject]@{ Codigo = 1; Salida = 'ERROR: Unable to establish existence of the account specified.' } } }
     if ($a[0] -eq '/Run') {
         if ($tn -eq 'PatchGuard_Reboot') { [void](Invoke-PGDemoReinicio $dns) }
         elseif ($tn -match '^PatchGuard_(.+)$') { Start-PGDemoHilo $script:DemoTrabajo @{ Servidor = (Get-PGDemoRuta $dns); Job = $Matches[1]; Objetivos = $script:DemoMeta } }
@@ -211,11 +213,23 @@ $script:DemoTrabajo = {
 function Get-PGDemoSondas {
     @{
         Dns = { param($dns) @{ Ok = $true; Detalle = '10.0.0.10' } }
-        Tcp = { param($dns, $puerto, $ms) Start-Sleep -Milliseconds 60; $s = Read-PGDemo $dns; if ($s -and $s.Acceso) { @{ Ok = $true; Detalle = "port $puerto open" } } else { @{ Ok = $false; Detalle = "port $puerto closed" } } }
+        Tcp = { param($dns, $puerto, $ms) Start-Sleep -Milliseconds 60; if (Test-PGDemoPuerto $dns $puerto) { @{ Ok = $true; Detalle = "port $puerto open" } } else { @{ Ok = $false; Detalle = "port $puerto closed or filtered" } } }
+        Vida = { param($dns, $nombre) @{ Ping = $false; Vecino = $true; Ultimo = (Get-Date).AddDays(-3) } }
         Registro = { param($dns) $s = Read-PGDemo $dns; if ($s.Registro) { @{ Ok = $true; Detalle = "build $($s.Build)" } } else { @{ Ok = $false; Detalle = 'The network path was not found.' } } }
         Escritura = { param($dns) @{ Ok = $true; Detalle = 'can write to C$' } }
         Disco = { param($dns) $s = Read-PGDemo $dns; @{ Ok = $true; Detalle = "$($s.GB) GB free on C:"; GB = $s.GB } }
-        Tareas = { param($dns) @{ Ok = $true; Detalle = 'can query scheduled tasks' } }
+        Tareas = { param($dns) $s = Read-PGDemo $dns; if ($s -and $s.PSObject.Properties['Firewall'] -and $s.Firewall) { @{ Ok = $false; Detalle = 'blocked by the firewall of the server'; Firewall = $true } } else { @{ Ok = $true; Detalle = 'can create scheduled tasks' } } }
     }
 }
-function Repair-PGDemo { param([string[]]$Servidores) foreach ($n in $Servidores) { $s = Read-PGDemo "$($n.ToLower()).client.local"; if ($s) { $s.Registro = $true; Write-PGDemo $s; Write-PGLog "${n}: Remote Registry service started (demo)" } } }
+function Repair-PGDemo { param([string[]]$Servidores) foreach ($n in @($Servidores | Select-Object -Unique)) { $dns = "$($n.ToLower()).client.local"; $s = Read-PGDemo $dns; if (-not $s) { continue }
+        if (-not $s.Acceso) { if ($s.PSObject.Properties['Abre'] -and $s.Abre -contains 5985) { $o = Open-PGAcceso $n $dns; Write-PGLog "${n}: $($o.Detalle) (demo)" }; continue }
+        if (-not $s.Registro) { $s.Registro = $true; Write-PGDemo $s; Write-PGLog "${n}: Remote Registry service started (demo)" }
+        if ($s.PSObject.Properties['Firewall'] -and $s.Firewall) { [void](Set-PGFirewallTareas $n $dns); Write-PGLog "${n}: firewall open only for this machine (demo)" }
+        if ([double]$s.GB -lt 10) { $o = Clear-PGEspacio $n $dns; Write-PGLog "${n}: $($o.Detalle) (demo)" } } }
+function Set-PGDemoFirewall { param([string]$DNS, [bool]$Abierto) Start-Sleep 2; $s = Read-PGDemo $DNS; $s | Add-Member -NotePropertyName Firewall -NotePropertyValue (-not $Abierto) -Force; Write-PGDemo $s }
+# The policy of the demo arrives in 15 seconds, not in two hours.
+function Test-PGDemoPuerto { param([string]$DNS, [int]$Puerto) $s = Read-PGDemo $DNS
+    if ($s -and -not $s.Acceso -and $s.PSObject.Properties['Politica'] -and ((Get-Date) - [datetime]$s.Politica).TotalSeconds -gt 15) { $s.Acceso = $true; Write-PGDemo $s }
+    [bool]($s -and ($s.Acceso -or ($s.PSObject.Properties['Abre'] -and $s.Abre -contains $Puerto))) }
+function Set-PGDemoAcceso { param([string]$DNS, [switch]$Politica) Start-Sleep 2; $s = Read-PGDemo $DNS; if ($Politica) { $s | Add-Member -NotePropertyName Politica -NotePropertyValue (Get-Date -Format s) -Force } else { $s.Acceso = $true }; Write-PGDemo $s }
+function Clear-PGDemoEspacio { param([string]$DNS) foreach ($p in 1..6) { Write-PGAvance "Emptying the Windows Update cache, $($p * 40) of 240"; Start-Sleep -Milliseconds 400 }; Write-PGAvance -Fin; $s = Read-PGDemo $DNS; $a = $s.GB; $s.GB = 13.1; Write-PGDemo $s; [pscustomobject]@{ Ok = $true; Antes = $a; Libre = 13.1; Detalle = "it had $a GB free and now it has 13.1 GB" } }
