@@ -4,10 +4,14 @@
     Uses the Windows Update API (WUA): the server itself searches its source (WSUS or Microsoft Update),
     downloads and installs the KBs from trabajo.json, in order and one by one. Never reboots.
     Search mode: it only checks whether the server offers each KB; it installs nothing.
+    Check mode: compares services and functional checks with those of the restore point; it changes nothing.
+    Health mode: only does the functional checks (Health-Local.ps1) and leaves them in salud.json.
+    Rollback mode: uninstalls the packages that PatchGuard added after the restore point. Never reboots either.
     Leaves the progress in estado.json, which PatchGuard reads over SMB.
 #>
 $ErrorActionPreference = 'Stop'
 $carpeta    = $PSScriptRoot
+if (Test-Path -LiteralPath (Join-Path $carpeta 'Health-Local.ps1')) { . (Join-Path $carpeta 'Health-Local.ps1') }
 
 # A package is looked up in the job folder and in the fixed package folder of the server (..\_packages), where PatchGuard copies it.
 function Resolve-RutaPaquete {
@@ -26,6 +30,9 @@ $idMU       = '7971f918-a847-4430-9279-4a52d1efe18d'
 $codigos    = @()
 $etiquetaActual = ''
 $trabajo    = $null
+$reiniciar  = $false
+$rutaPunto  = $null      # restore point file of this plan (..\_restore\restore_<plan>.json)
+$registrarAgregados = $false
 
 # region Sistema
 function Get-LibreGB { [math]::Round((Get-PSDrive ($env:SystemDrive.Substring(0, 1))).Free / 1GB, 1) }
@@ -177,17 +184,15 @@ function Get-PctGlobalDism {
     [int][math]::Min(99, [math]::Floor((([int]$Paso - 1) * 100 + $Pct) / [int]$Total))
 }
 
-# Installs with DISM (.cab, or .msu on Server 2016 and later) and shows the REAL percentage in estado.json.
-# DISM writes to dism_out.txt in the job folder; the percentage is read from there every 3 seconds.
-# Returns the exit code, or $null if DISM could not even be started.
-function Install-PaqueteDism {
-    param([string[]]$Rutas)
+# Runs DISM and shows its REAL percentage in estado.json. DISM writes to dism_out.txt in the job folder and it is read from there every
+# 3 seconds. $Texto starts the message ("Installing KB... from local package"). Returns the exit code, or $null if it could not be started.
+function Invoke-DismConAvance {
+    param([string]$Argumentos, [string]$Texto)
     $exe = Join-Path $env:windir 'System32\dism.exe'
     $salida = Join-Path $carpeta 'dism_out.txt'
     $errores = Join-Path $carpeta 'dism_err.txt'
     foreach ($f in @($salida, $errores)) { try { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } catch { } }
-    $arg = '/Online /Add-Package ' + ((@($Rutas) | ForEach-Object { '/PackagePath:"' + $_ + '"' }) -join ' ') + ' /NoRestart'
-    try { $pr = Start-Process -FilePath $exe -ArgumentList $arg -PassThru -WindowStyle Hidden -RedirectStandardOutput $salida -RedirectStandardError $errores -ErrorAction Stop }
+    try { $pr = Start-Process -FilePath $exe -ArgumentList $Argumentos -PassThru -WindowStyle Hidden -RedirectStandardOutput $salida -RedirectStandardError $errores -ErrorAction Stop }
     catch { Write-Reg "Could not start DISM: $($_.Exception.Message)"; return $null }
     [void]$pr.Handle
     $ini = Get-Date
@@ -199,8 +204,8 @@ function Install-PaqueteDism {
         if ($pg.Paso) { $paso = $pg.Paso; $total = $pg.Total }
         $pct = Get-PctGlobalDism $paso $total $pg.Pct
         $txtPaso = if ($total -and $total -gt 1) { ", step $paso of $total" } else { '' }
-        if ($pct -ge 0) { Set-Estado 'IN PROGRESS' "Installing $etiquetaActual from local package (DISM$txtPaso, $min min)" -Pct $pct -SinRegistro }
-        else { Set-Estado 'IN PROGRESS' "Installing $etiquetaActual from local package (DISM is preparing the package, $min min)" -SinRegistro }
+        if ($pct -ge 0) { Set-Estado 'IN PROGRESS' "$Texto (DISM$txtPaso, $min min)" -Pct $pct -SinRegistro }
+        else { Set-Estado 'IN PROGRESS' "$Texto (DISM is preparing the package, $min min)" -SinRegistro }
     }
     $codigo = [int]$pr.ExitCode
     if ($codigo -ne 0 -and $codigo -ne 3010) {
@@ -210,6 +215,58 @@ function Install-PaqueteDism {
         Write-Reg 'DISM log: C:\Windows\Logs\DISM\dism.log'
     }
     $codigo
+}
+
+# Installs one or several .cab files with DISM (in order, in a single call).
+function Install-PaqueteDism {
+    param([string[]]$Rutas)
+    $arg = '/Online /English /Add-Package ' + ((@($Rutas) | ForEach-Object { '/PackagePath:"' + $_ + '"' }) -join ' ') + ' /NoRestart'
+    Invoke-DismConAvance $arg "Installing $etiquetaActual from local package"
+}
+
+# Uninstalls one package by its full identity (rollback).
+function Remove-PaqueteDism {
+    param([string]$Paquete)
+    Invoke-DismConAvance "/Online /English /Remove-Package /PackageName:$Paquete /NoRestart" "Rolling back $etiquetaActual"
+}
+
+# Packages of this Windows: objects with Nombre (full identity) and Estado (Installed, Install Pending, Superseded...).
+function Get-PaquetesSO {
+    param([string]$Texto = 'Reading the installed packages')
+    $exe = Join-Path $env:windir 'System32\dism.exe'
+    $salida = Join-Path $carpeta 'dism_packages.txt'
+    $errores = Join-Path $carpeta 'dism_packages_err.txt'
+    $pr = Start-Process -FilePath $exe -ArgumentList '/Online /English /Get-Packages /Format:List' -PassThru -WindowStyle Hidden -RedirectStandardOutput $salida -RedirectStandardError $errores -ErrorAction Stop
+    [void]$pr.Handle
+    $ini = Get-Date
+    while (-not $pr.WaitForExit(3000)) {
+        $seg = [int]((Get-Date) - $ini).TotalSeconds
+        Set-Estado 'IN PROGRESS' "$Texto ($seg s)" -SinRegistro
+        if ($seg -gt 900) { try { $pr.Kill() } catch { }; throw 'DISM did not list the installed packages in 15 min' }
+    }
+    if ([int]$pr.ExitCode -ne 0) { throw ('DISM could not list the installed packages (0x{0:X8})' -f [int]$pr.ExitCode) }
+    @(ConvertFrom-ListaDism ([IO.File]::ReadAllText($salida)))
+}
+
+# Running services that should be running again after the reboot: automatic ones, plus the critical ones of the roles whatever their start mode.
+function Get-ServiciosActivos {
+    @(Get-CimInstance -ClassName Win32_Service -ErrorAction Stop | Where-Object { $_.State -eq 'Running' } |
+        ForEach-Object { [pscustomobject]@{ Nombre = [string]$_.Name; Titulo = [string]$_.DisplayName; Auto = ($_.StartMode -eq 'Auto') } })
+}
+
+# IIS sites and application pools that are started ("site:Default Web Site", "pool:DefaultAppPool"). Empty without IIS.
+function Get-IISActivo {
+    $app = Join-Path $env:windir 'System32\inetsrv\appcmd.exe'
+    if (-not (Test-Path -LiteralPath $app)) { return @() }
+    $ErrorActionPreference = 'Continue'
+    @(& $app list site '/state:Started' '/text:name' | Where-Object { $_ } | ForEach-Object { "site:$_" }) +
+    @(& $app list apppool '/state:Started' '/text:name' | Where-Object { $_ } | ForEach-Object { "pool:$_" })
+}
+
+# Only one PatchGuard installation at a time on this server (also seen by the reboot task). $true if this process holds it.
+function Enter-Exclusivo {
+    $script:mutex = New-Object Threading.Mutex($false, 'Global\PatchGuard_Install')
+    try { $script:mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $true }
 }
 
 # DISM cannot install an .msu online (Server 2016: 0x80070032 "not supported"), but it does install the .cab packages inside it.
@@ -233,6 +290,12 @@ function Expand-PaqueteMsu {
             Set-Estado 'IN PROGRESS' "Installing $etiquetaActual from local package (extracting the .cab from the .msu, $min min)" -SinRegistro
         }
         if ([int]$pr.ExitCode -ne 0) { Write-Reg "expand.exe returned $($pr.ExitCode)"; Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue; return $null }
+        # Server 2025 style .msu: the update itself is a .wim/.psf, the .cab files are only helpers. Installing just those would look like a success.
+        if (@(Get-ChildItem -LiteralPath $dir -File -ErrorAction Stop | Where-Object { $_.Extension -in '.wim', '.psf' }).Count) {
+            Write-Reg 'The .msu carries its update as .wim/.psf: it cannot be installed from its .cab files'
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+            return $null
+        }
         $todos = @(Get-ChildItem -LiteralPath $dir -Filter *.cab -File -ErrorAction Stop | Where-Object { $_.Name -ine 'WSUSSCAN.cab' })
         if (-not $todos.Count) { Write-Reg 'The .msu has no .cab package inside'; Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue; return $null }
         $orden = @()
@@ -367,6 +430,7 @@ function Get-ResultadoSQL {
         0    { return @{ Ok = $true; Reinicio = $false; Texto = "SQL installed ($hex)" } }
         3010 { return @{ Ok = $true; Reinicio = $true;  Texto = 'SQL installed, reboot pending (3010)' } }
         1641 { return @{ Ok = $true; Reinicio = $true;  Texto = 'SQL installed, reboot pending (1641)' } }
+        -2067919934 { return @{ Ok = $false; Reinicio = $true; Texto = "SQL setup asks for a reboot before installing ($hex)" } }
         1618 { return @{ Ok = $false; Reinicio = $false; Texto = 'another installation is in progress on the server (1618): wait and install again' } }
         default { return @{ Ok = $false; Reinicio = $false; Texto = "SQL setup returned $Codigo ($hex). Details: C:\Program Files\Microsoft SQL Server\<version>\Setup Bootstrap\Log\Summary.txt (a package for another track, GDR/CU, or a pending reboot are the usual causes)" } }
     }
@@ -379,9 +443,11 @@ function Write-Reg { param([string]$Mensaje) try { ('{0:HH:mm:ss} {1}' -f (Get-D
 # -Pct: progress percentage (for the PatchGuard bar). -SinRegistro: only updates estado.json, not the log.
 # PatchGuard reads estado.json over SMB while it is rewritten: a write failure is retried and never stops the installation.
 function Set-Estado {
-    param([string]$Estado, [string]$Mensaje = '', [int]$Pct = -1, [switch]$SinRegistro)
+    param([string]$Estado, [string]$Mensaje = '', [int]$Pct = -1, [switch]$SinRegistro, [switch]$Reinicio)
+    # Before any final state of an installation: write down in the restore point which packages were added (that is what a rollback removes).
+    if ($Estado -ne 'IN PROGRESS' -and $script:registrarAgregados) { $script:registrarAgregados = $false; Save-Agregados }
     if (-not $SinRegistro) { Write-Reg "$Estado - $Mensaje" }
-    $json = @{ Estado = $Estado; Mensaje = $Mensaje; Progreso = $(if ($Pct -ge 0) { $Pct } else { $null }); Codigos = @($codigos); Actualizado = (Get-Date -Format s) } |
+    $json = @{ Estado = $Estado; Mensaje = $Mensaje; Progreso = $(if ($Pct -ge 0) { $Pct } else { $null }); Reinicio = [bool]$Reinicio; Codigos = @($codigos); Actualizado = (Get-Date -Format s) } |
         ConvertTo-Json -Depth 4
     $tmp = "$rutaEstado.tmp"
     for ($n = 1; $n -le 3; $n++) {
@@ -394,6 +460,166 @@ function Set-Estado {
     }
     try { Set-Content -LiteralPath $rutaEstado -Value $json -Encoding UTF8 -ErrorAction Stop }
     catch { Write-Reg "Could not write estado.json: $($_.Exception.Message)" }
+}
+
+# Final failure. If an earlier step is installed and waits for a reboot, Windows Update stays paused and the state says so:
+# installing anything on top of a pending reboot can fail at boot (0x800f0840).
+function Set-Fallo {
+    param([string]$Mensaje)
+    if ($reiniciar -or (Test-ReinicioPendiente)) {
+        Set-Estado 'FAILED' "$Mensaje. An earlier step is already installed and waits for a reboot: reboot, verify and install again" -Reinicio
+    }
+    else { Resume-WU; Set-Estado 'FAILED' $Mensaje }
+}
+
+# region Restore point
+# Windows Server has no System Restore: the restore point is a record (packages, build, services, IIS) taken BEFORE the first change of the plan.
+# The rollback uninstalls exactly the packages that were added afterwards.
+function ConvertFrom-ListaDism {
+    param([string]$Texto)
+    foreach ($m in [regex]::Matches($Texto, '(?m)^\s*Package Identity\s*:\s*(\S+)\s*\r?\n\s*State\s*:\s*([^\r\n]+)')) {
+        [pscustomobject]@{ Nombre = $m.Groups[1].Value; Estado = $m.Groups[2].Value.Trim() }
+    }
+}
+
+# Update packages present now that were not there before. The servicing stack cannot be uninstalled: it is left out.
+function Get-Agregados {
+    param($Antes, $Ahora)
+    $previos = @{}
+    foreach ($a in @($Antes)) { $previos[[string]$a] = $true }
+    @($Ahora | Where-Object { $_.Estado -in 'Installed', 'Install Pending' -and $_.Nombre -match '^Package_for_' -and $_.Nombre -notmatch '(?i)ServicingStack' -and -not $previos.ContainsKey([string]$_.Nombre) } | ForEach-Object { [string]$_.Nombre })
+}
+
+function Read-Punto {
+    if (-not $rutaPunto -or -not (Test-Path -LiteralPath $rutaPunto)) { return $null }
+    Get-Content -LiteralPath $rutaPunto -Raw -Encoding UTF8 | ConvertFrom-Json
+}
+
+function Write-Punto {
+    param($Punto)
+    $Punto | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$rutaPunto.tmp" -Encoding UTF8 -ErrorAction Stop
+    Move-Item -LiteralPath "$rutaPunto.tmp" -Destination $rutaPunto -Force -ErrorAction Stop
+}
+
+# Services to compare: automatic ones, plus the critical ones of the roles. Left out: the ones that stop by themselves and the per-user ones (Name_1a2b3c).
+function Select-Servicios {
+    param($Servicios)
+    $ignorar = @($trabajo.Validacion.Ignorar | Where-Object { $_ })
+    $criticos = @($trabajo.Validacion.Criticos | Where-Object { $_ })
+    foreach ($s in @($Servicios)) {
+        $n = [string]$s.Nombre
+        $critico = [bool]@($criticos | Where-Object { $n -like $_ }).Count
+        if (-not $s.Auto -and -not $critico) { continue }
+        if ($n -match '_[0-9a-fA-F]{4,}$' -or @($ignorar | Where-Object { $n -like $_ }).Count) { continue }
+        [pscustomobject]@{ Nombre = $n; Titulo = [string]$s.Titulo; Critico = $critico }
+    }
+}
+
+# Taken once per plan: if the installation continues after a reboot, the original one (before the first patch) is kept.
+function New-Punto {
+    $dir = Split-Path $rutaPunto -Parent
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null }
+    $ya = Read-Punto
+    if ($ya -and @($ya.Paquetes).Count) { Write-Reg "Restore point already taken on $($ya.Creado) (build $($ya.Build).$($ya.UBR)): kept"; return }
+    Set-Estado 'IN PROGRESS' 'Creating the restore point (packages, build and services)'
+    $paq = @(Get-PaquetesSO 'Creating the restore point: reading the installed packages' | Where-Object { $_.Estado -in 'Installed', 'Install Pending', 'Superseded' } | ForEach-Object { [string]$_.Nombre })
+    if (-not $paq.Count) { throw 'the list of installed packages came back empty' }
+    $srv = @(Select-Servicios (Get-ServiciosActivos))
+    $salud = Get-FotoSalud 'Creating the restore point: checking' 300
+    $iis = @(); try { $iis = @(Get-IISActivo) } catch { Write-Reg "IIS could not be read: $($_.Exception.Message)" }
+    Write-Punto ([pscustomobject]@{ Version = 1; Creado = (Get-Date -Format s); Build = (Get-BuildSO); UBR = (Get-UBR); Paquetes = $paq; Servicios = $srv; IIS = $iis; Agregados = @(); Registrado = $false; Salud = $salud; Propias = @($trabajo.Validacion.Pruebas | Where-Object { $_ }) })
+    if (@((Read-Punto).Paquetes).Count -ne $paq.Count) { throw 'the restore point could not be read back' }
+    Write-Reg "Restore point created: build $(Get-BuildSO).$(Get-UBR), $($paq.Count) packages, $($srv.Count) services, $($iis.Count) IIS sites/pools, $(if ($salud) { @($salud.Pruebas).Count } else { 'no' }) functional checks"
+    # Only the newest 5 restore points are kept.
+    foreach ($pat in 'restore_*.json', 'health_*.json') { Get-ChildItem -LiteralPath $dir -Filter $pat -File | Sort-Object LastWriteTime -Descending | Select-Object -Skip 5 | Remove-Item -Force -ErrorAction SilentlyContinue }
+}
+
+function Save-Agregados {
+    try {
+        $pt = Read-Punto
+        if (-not $pt) { return }
+        $nuevos = @(Get-Agregados $pt.Paquetes (Get-PaquetesSO 'Updating the restore point: reading the installed packages'))
+        $pt.Agregados = @(@($pt.Agregados) + $nuevos | Where-Object { $_ } | Select-Object -Unique)
+        $pt.Registrado = $true
+        Write-Punto $pt
+        Write-Reg "Restore point: $(@($pt.Agregados).Count) package(s) added since it was taken: $(@($pt.Agregados) -join ', ')"
+    }
+    catch { Write-Reg "Could not update the restore point: $($_.Exception.Message)" }
+}
+
+# What was running at the restore point and is not running now. Critical ones first.
+function Get-Caidos {
+    param($Punto)
+    $ahora = @{}
+    foreach ($s in @(Get-ServiciosActivos)) { $ahora[[string]$s.Nombre] = $true }
+    $r = @()
+    foreach ($s in @($Punto.Servicios | Where-Object { $_ } | Sort-Object @{ Expression = { -not $_.Critico } }, Nombre)) {
+        if (-not $ahora.ContainsKey([string]$s.Nombre)) { $r += "$(if ($s.Critico) { 'CRITICAL ' })service $($s.Nombre) ($($s.Titulo))" }
+    }
+    $iisAntes = @($Punto.IIS | Where-Object { $_ })
+    if ($iisAntes.Count) {
+        $iisAhora = @(); try { $iisAhora = @(Get-IISActivo) } catch { }
+        foreach ($x in $iisAntes) { if ($iisAhora -notcontains $x) { $r += ('IIS ' + ($x -replace '^site:', 'site ' -replace '^pool:', 'application pool ')) } }
+    }
+    @($r)
+}
+
+# Functional checks (sites, SQL, Active Directory, ports, checks.json...). $null if they are turned off. They never stop an installation.
+function Get-FotoSalud {
+    param([string]$Texto, [int]$LimiteSeg = 0)
+    if (-not $trabajo.Validacion.Salud -or -not (Get-Command Get-Salud -ErrorAction SilentlyContinue)) { return $null }
+    try { Get-Salud -Pruebas @($trabajo.Validacion.Pruebas | Where-Object { $_ }) -LimiteSeg $LimiteSeg -Avance { param($Que) Set-Estado 'IN PROGRESS' "${Texto}: $Que" -SinRegistro } }
+    catch { Write-Reg "The functional checks could not be done: $($_.Exception.Message)"; $null }
+}
+
+function Write-Salud { param($Objeto) $Objeto | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $carpeta 'salud.json') -Encoding UTF8 }
+
+# Photo taken right before rebooting (Reboot-Local.ps1), if there is one of this restore point.
+function Read-FotoReinicio {
+    $f = Join-Path (Split-Path $rutaPunto -Parent) ((Split-Path $rutaPunto -Leaf) -replace '^restore_', 'health_')
+    if (Test-Path -LiteralPath $f) { try { Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json } catch { } }
+}
+
+# Compares with the photo before patching; the one before rebooting tells whether something had already broken by then.
+function Get-DiferenciaSalud {
+    param($Punto, $Ahora)
+    if (-not $Punto.PSObject.Properties['Salud'] -or -not $Punto.Salud -or -not $Ahora) { return }
+    $dif = @(Compare-Salud $Punto.Salud $Ahora)
+    $med = Read-FotoReinicio
+    if ($med) {
+        $f = ([datetime]$med.Fecha).ToString('yyyy-MM-dd HH:mm')
+        $malAntes = @{}; foreach ($x in @(Compare-Salud $Punto.Salud $med)) { if ($x.Resultado -eq 'BROKEN') { $malAntes["$($x.Tipo)|$($x.Nombre)"] = $true } }
+        foreach ($x in $dif) { if ($x.Resultado -eq 'BROKEN') { $x.Nota = if ($malAntes["$($x.Tipo)|$($x.Nombre)"]) { "already failed on $f, before rebooting" } else { "still worked on $f, before rebooting" } } }
+    }
+    $dif
+}
+
+function Get-ResultadoRollback {
+    param([int]$Codigo)
+    $hex = '0x{0:X8}' -f $Codigo
+    switch ($Codigo) {
+        0           { return @{ Ok = $true;  Reinicio = $false; Texto = "uninstalled ($hex)" } }
+        3010        { return @{ Ok = $true;  Reinicio = $true;  Texto = 'uninstalled, reboot pending (3010)' } }
+        -2146498555 { return @{ Ok = $true;  Reinicio = $false; Texto = "it was no longer installed ($hex)" } }
+        -2146498523 { return @{ Ok = $false; Reinicio = $false; Texto = "Windows marks it as permanent and does not allow uninstalling it ($hex): recover from the backup or the VM checkpoint" } }
+        default     { return @{ Ok = $false; Reinicio = $false; Texto = "DISM returned $Codigo ($hex)" } }
+    }
+}
+# endregion Restore point
+
+# The package must be exactly the one PatchGuard sent (SHA256 in trabajo.json, which only SYSTEM and Administrators can write).
+# Size and date are not enough: this file runs as SYSTEM.
+function Test-Integridad {
+    param([string]$Ruta)
+    $nombre = Split-Path $Ruta -Leaf
+    $esperado = [string](@($trabajo.Hashes | Where-Object { $_.Archivo -ieq $nombre }) | Select-Object -First 1).SHA256
+    if (-not $esperado) { Write-Reg "${nombre}: no SHA256 in the job"; return $false }
+    Set-Estado 'IN PROGRESS' "Checking the integrity of $nombre"
+    $h = (Get-FileHash -LiteralPath $Ruta -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ($h -ieq $esperado) { return $true }
+    Write-Reg "${nombre}: SHA256 $h, expected $esperado. The file is deleted"
+    Remove-Item -LiteralPath $Ruta -Force -ErrorAction SilentlyContinue
+    $false
 }
 
 function Get-OfrecidoPara {
@@ -425,12 +651,100 @@ try {
         exit 0
     }
 
+    if ($trabajo.Modo -eq 'Health') {
+        $s = Get-FotoSalud 'Checking'
+        if (-not $s) { Set-Estado 'FAILED' 'The functional checks could not be done'; exit 1 }
+        Write-Salud $s
+        Set-Estado 'OK' "$(@($s.Pruebas).Count) checks done"
+        exit 0
+    }
+
+    if ([string]$trabajo.Punto -match '^[A-Za-z0-9._-]{1,150}$') { $rutaPunto = Join-Path (Join-Path (Split-Path $carpeta -Parent) '_restore') "restore_$($trabajo.Punto).json" }
+
+    if ($trabajo.Modo -eq 'Check') {
+        $pt = Read-Punto
+        if (-not $pt) { Set-Estado 'OK' 'NO SNAPSHOT: there is no restore point to compare the services with'; exit 0 }
+        $n = @($pt.Servicios | Where-Object { $_ }).Count + @($pt.IIS | Where-Object { $_ }).Count
+        $hay = $trabajo.Validacion.Salud -and $pt.PSObject.Properties['Salud'] -and $pt.Salud
+        # After a reboot, delayed services take a few minutes: it waits before saying that they are down.
+        $limite = (Get-Date).AddMinutes([double]$trabajo.Validacion.EsperaMin)
+        while ($true) {
+            $caidos = @(if ($trabajo.Validacion.Servicios -ne $false) { Get-Caidos $pt })
+            # The functional checks only make sense when the services are already up (or when there is no more time to wait).
+            if ($hay -and (-not $caidos.Count -or (Get-Date) -ge $limite)) {
+                $dif = @(Get-DiferenciaSalud $pt (Get-FotoSalud 'Checking'))
+                $rotas = @($dif | Where-Object { $_.Resultado -eq 'BROKEN' })
+            }
+            else { $dif = @(); $rotas = @() }
+            if ((-not $caidos.Count -and -not $rotas.Count) -or (Get-Date) -ge $limite) { break }
+            $falta = @($caidos) + @($rotas | ForEach-Object { "$($_.Nombre): $($_.Ahora)" })
+            Set-Estado 'IN PROGRESS' "Waiting for $($falta.Count) to come back: $($falta[0])$(if ($falta.Count -gt 1) { '...' })" -SinRegistro
+            Start-Sleep -Seconds 10
+        }
+        $txt = "$n services/IIS items running, the same as before patching"
+        if ($hay -and -not $dif.Count) { $txt += '. The functional checks could not be repeated' }
+        elseif ($hay) {
+            Write-Salud ([pscustomobject]@{ Antes = $pt.Salud.Fecha; Ahora = (Get-Date -Format s); Diferencias = $dif })
+            foreach ($x in @($dif | Where-Object { $_.Resultado -ne 'SAME' })) { Write-Reg "$($x.Resultado): $($x.Nombre), before: $($x.Antes), now: $($x.Ahora). $($x.Nota)" }
+            $cta = { param($R) @($dif | Where-Object { $_.Resultado -eq $R }).Count }
+            $txt += ". $(& $cta 'SAME') of $($dif.Count) functional checks the same as before"
+            if (& $cta 'ALREADY') { $txt += ", $(& $cta 'ALREADY') already failed before patching" }
+            if (& $cta 'UNKNOWN') { $txt += ", $(& $cta 'UNKNOWN') could not be checked" }
+            $leves = @($rotas | Where-Object { $_.Leve })
+            if ($leves.Count) { $txt += ". To watch (does not block): $(@($leves | ForEach-Object { "$($_.Nombre): $($_.Ahora)" }) -join '; ')" }
+        }
+        $malas = @($rotas | Where-Object { -not $_.Leve } | ForEach-Object { "$($_.Nombre): before $($_.Antes), now $($_.Ahora)$(if ($_.Nota) { " ($($_.Nota))" })" })
+        if ($caidos.Count -or $malas.Count) {
+            $codigos = @($caidos) + $malas
+            $p = @(if ($caidos.Count) { "$($caidos.Count) of $n were running before patching and are not running now: $($caidos -join '; ')" }; if ($malas.Count) { "$($malas.Count) check(s) worked before patching and do not work now: $($malas -join '; ')" })
+            Set-Estado 'SERVICES DOWN' ($p -join '. ')
+        }
+        else { Set-Estado 'OK' $txt }
+        exit 0
+    }
+
+    if (-not (Enter-Exclusivo)) { Set-Estado 'ABORTED' 'Another PatchGuard installation is running on this server'; exit 2 }
+
+    if ($trabajo.Modo -eq 'Rollback') {
+        if (Test-ReinicioPendiente) { Set-Estado 'ABORTED' 'A reboot is pending. Reboot first and then roll back'; exit 2 }
+        if (Test-InstaladorActivo) { Set-Estado 'ABORTED' 'Another installer (wusa or DISM) is already running'; exit 2 }
+        $pt = Read-Punto
+        if (-not $pt) { Set-Estado 'ABORTED' 'There is no restore point of this plan on the server'; exit 2 }
+        $ahora = @(Get-PaquetesSO 'Rollback: reading the installed packages')
+        # If the installation was cut before writing down what it added, it is worked out by comparing with the restore point.
+        $quitar = if ($pt.Registrado) { @($pt.Agregados | Where-Object { $_ }) } else { @(Get-Agregados $pt.Paquetes $ahora) }
+        $vivos = @{}; foreach ($x in $ahora) { if ($x.Estado -in 'Installed', 'Install Pending') { $vivos[[string]$x.Nombre] = $true } }
+        # Reverse order: .NET and the rest first, the Windows cumulative (RollupFix) last.
+        $quitar = @($quitar | Where-Object { $vivos.ContainsKey([string]$_) -and $_ -notmatch '(?i)ServicingStack' } | Sort-Object @{ Expression = { $_ -match 'RollupFix' } })
+        if (-not $quitar.Count) { Set-Estado 'OK' 'Nothing to roll back: none of the packages added by this plan is installed'; exit 0 }
+        Suspend-WU
+        foreach ($x in $quitar) {
+            $etiquetaActual = ($x -split '~')[0] + ' ' + ($x -split '~')[-1]
+            Set-Estado 'IN PROGRESS' "Rolling back $etiquetaActual"
+            $codigo = Remove-PaqueteDism $x
+            if ($null -eq $codigo) { Set-Fallo 'DISM could not be started'; exit 1 }
+            $r = Get-ResultadoRollback $codigo
+            $codigos += "${etiquetaActual}: $($r.Texto)"
+            if (-not $r.Ok) { Set-Fallo "${etiquetaActual}: $($r.Texto)"; exit 1 }
+            if ($r.Reinicio) { $reiniciar = $true }
+        }
+        if ($reiniciar -or (Test-ReinicioPendiente)) { Set-Estado 'REBOOT' "Rolled back $($quitar.Count) package(s). A reboot is pending" }
+        else { Resume-WU; Set-Estado 'OK' "Rolled back $($quitar.Count) package(s) without a reboot" }
+        exit 0
+    }
+
     $libre = Get-LibreGB
     if ($libre -lt $trabajo.EspacioMinimoGB) { Set-Estado 'ABORTED' "Not enough space: $libre GB free"; exit 2 }
     if (Test-ReinicioPendiente) { Set-Estado 'ABORTED' 'A reboot is pending. Reboot and try again'; exit 2 }
     if (Test-InstaladorActivo) { Set-Estado 'ABORTED' 'Another installer (wusa or DISM) is already running'; exit 2 }
 
+    # No restore point, no installation.
+    if (-not $rutaPunto) { Set-Estado 'ABORTED' 'The job has no valid restore point name: nothing was installed'; exit 2 }
+    try { New-Punto }
+    catch { Set-Estado 'ABORTED' "The restore point could not be created ($($_.Exception.Message)): nothing was installed"; exit 2 }
+
     Suspend-WU
+    $registrarAgregados = $true
     $reiniciar = $false
     $reescaneos = @{}
     for ($i = 0; $i -lt $pasos.Count; $i++) {
@@ -460,13 +774,19 @@ try {
             if (-not $cands.Count -and $p.Paquete) { $cands = @($p.Paquete) }
             $ruta = $null
             foreach ($rel in $cands) { $c = Resolve-RutaPaquete $rel; if ($c) { $ruta = $c; break } }
-            if (-not $ruta) { Resume-WU; Set-Estado 'FAILED' "The SQL package for $($p.Etiqueta) did not reach this server"; exit 1 }
+            if (-not $ruta) { Set-Fallo "The SQL package for $($p.Etiqueta) did not reach this server"; exit 1 }
+            if (-not (Test-Integridad $ruta)) { Set-Fallo "$([IO.Path]::GetFileName($ruta)) is damaged or altered (SHA256 does not match): it was not installed and it was deleted. Install again and it will be copied again"; exit 1 }
             $etiquetaActual = "SQL $($p.Etiqueta) ($(@($p.Instancias) -join ', '))"
             Set-Estado 'IN PROGRESS' "Installing $etiquetaActual from $([IO.Path]::GetFileName($ruta))"
             $codigo = Install-SQLPaquete $ruta
             $r = Get-ResultadoSQL $codigo
             $codigos += "$($p.Etiqueta) [$([IO.Path]::GetFileName($ruta))]: $($r.Texto)"
-            if (-not $r.Ok) { Resume-WU; Set-Estado 'FAILED' "$($p.Etiqueta): $($r.Texto)"; exit 1 }
+            if (-not $r.Ok -and $r.Reinicio) {
+                $faltan = @($pasos[$i..($pasos.Count - 1)] | ForEach-Object { $_.Etiqueta }) -join ', '
+                Set-Estado 'PRE-REBOOT' "$($p.Etiqueta): $($r.Texto). Pending: $faltan"
+                exit 0
+            }
+            if (-not $r.Ok) { Set-Fallo "$($p.Etiqueta): $($r.Texto)"; exit 1 }
             if ($r.Reinicio -or (Test-ReinicioPendiente)) { $reiniciar = $true }
             continue
         }
@@ -479,6 +799,7 @@ try {
             foreach ($rel in $cands) {
                 $ruta = Resolve-RutaPaquete $rel
                 if (-not $ruta) { continue }
+                if (-not (Test-Integridad $ruta)) { Set-Fallo "$([IO.Path]::GetFileName($ruta)) is damaged or altered (SHA256 does not match): it was not installed and it was deleted. Install again and it will be copied again"; exit 1 }
                 $etiquetaActual = $p.Etiqueta
                 Set-Estado 'IN PROGRESS' "Installing $($p.Etiqueta) from local package ($([IO.Path]::GetFileName($ruta)))"
                 $codigo = Install-Paquete $ruta
@@ -488,8 +809,7 @@ try {
                 if ($codigo -notin @(-2145124329, -2146498530)) { break }
             }
             if (-not $r) {
-                Resume-WU
-                Set-Estado 'FAILED' "The package for $($p.Etiqueta) did not reach this server"
+                Set-Fallo "The package for $($p.Etiqueta) did not reach this server"
                 exit 1
             }
             if (-not $r.Ok -and $r.Reinicio) {
@@ -499,8 +819,7 @@ try {
                 exit 0
             }
             if (-not $r.Ok) {
-                Resume-WU
-                Set-Estado 'FAILED' "$($p.Etiqueta): $($r.Texto)"
+                Set-Fallo "$($p.Etiqueta): $($r.Texto)"
                 exit 1
             }
             if ($r.Reinicio -or (Test-ReinicioPendiente)) { $reiniciar = $true }
@@ -524,7 +843,6 @@ try {
             }
         }
         if (-not $hits.Count) {
-            Resume-WU
             $of = (@($oferta | ForEach-Object {
                 $kb = (@($_.KBs) -join '/'); $ti = [string]$_.Titulo
                 if ($ti.Length -gt 60) { $ti = $ti.Substring(0, 60) + '...' }
@@ -532,7 +850,7 @@ try {
             }) | Select-Object -Unique) -join '; '
             if (-not $of) { $of = 'nothing' }
             $donde = if ($trabajo.Origen -eq 'MicrosoftUpdate') { 'Microsoft Update' } else { 'its configured source (WSUS or Windows Update)' }
-            Set-Estado 'FAILED' "The server does not offer $($p.Etiqueta) in $donde. If it uses WSUS, approve the KB for the server group or change Instalacion.Origen to MicrosoftUpdate. It offers: $of"
+            Set-Fallo "The server does not offer $($p.Etiqueta) in $donde. If it uses WSUS, approve the KB for the server group or change Instalacion.Origen to MicrosoftUpdate. It offers: $of"
             exit 1
         }
         foreach ($h in $hits) {
@@ -541,8 +859,7 @@ try {
             $x = Install-WUAUpdate $h.Update
             $codigos += ("{0}: {1} rc={2} hr=0x{3:X8} reboot={4}" -f ($h.KBs -join '/'), $x.Fase, $x.ResultCode, $x.HResult, $x.Reinicio)
             if ($x.ResultCode -ne 2) {
-                Resume-WU
-                Set-Estado 'FAILED' "$($h.KBs -join '/'): $($x.Fase) returned rc=$($x.ResultCode) hr=0x$('{0:X8}' -f $x.HResult)"
+                Set-Fallo "$($h.KBs -join '/'): $($x.Fase) returned rc=$($x.ResultCode) hr=0x$('{0:X8}' -f $x.HResult)"
                 exit 1
             }
             if ($x.Reinicio) { $reiniciar = $true }
@@ -576,7 +893,6 @@ try {
 }
 catch {
     $msg = $_.Exception.Message
-    try { Resume-WU } catch { $msg += " | Could not restore Windows Update: $($_.Exception.Message)" }
-    Set-Estado 'FAILED' $msg
+    try { Set-Fallo $msg } catch { Set-Estado 'FAILED' "$msg | Could not restore Windows Update: $($_.Exception.Message)" }
     exit 1
 }

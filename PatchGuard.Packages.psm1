@@ -47,7 +47,7 @@ function Find-PGPaquete {
         foreach ($d in @((Join-Path $base $Build), $base)) {
             if (-not (Test-Path -LiteralPath $d)) { continue }
             $f = @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match "(?i)kb$n" -and ($_.Extension -match '(?i)^\.(msu|cab)$' -or ($Build -eq 'SQL' -and $_.Extension -ieq '.exe')) -and $_.Length -gt 1MB } |
+                Where-Object { $_.Name -match "(?i)kb$n(?!\d)" -and $_.Name -notmatch '(?i)arm64|-x86' -and ($_.Extension -match '(?i)^\.(msu|cab)$' -or ($Build -eq 'SQL' -and $_.Extension -ieq '.exe')) -and $_.Length -gt 1MB } |
                 Sort-Object LastWriteTime -Descending | Select-Object -First 1)
             if ($f.Count) { return [pscustomobject]@{ KB = "KB$n"; Archivo = $f[0].FullName; MB = [math]::Round($f[0].Length / 1MB, 1) } }
         }
@@ -184,6 +184,7 @@ function Sync-PGPaquetes {
     $lista = @($Necesarios); $idx = 0; $totalPaq = $lista.Count; $sinResp = 0
     foreach ($nec in $lista) {
         $idx++; $pref = "[$idx/$totalPaq] "
+        if (Test-PGParar) { Write-PGLog "${pref}$($nec.Etiqueta): not downloaded, you pressed Stop" 'WARN'; continue }
         $res = [pscustomobject]@{ Build = $nec.Build; Etiqueta = $nec.Etiqueta; Estado = ''; Archivo = ''; MB = 0; Detalle = '' }
         $ya = Find-PGPaquete -Raiz $Raiz -Build $nec.Build -KBs $nec.KBs
         if ($ya) { Write-PGLog "${pref}$($nec.Etiqueta): already downloaded"; $res.Estado = 'ALREADY DOWNLOADED'; $res.Archivo = $ya.Archivo; $res.MB = $ya.MB; $res; continue }
@@ -201,14 +202,19 @@ function Sync-PGPaquetes {
                 $ext = if ($nec.Build -eq 'SQL') { '(?i)\.exe$' } else { '(?i)\.(msu|cab)$' }
                 $enl = @(Get-PGCatalogoEnlaces -Id $sel.Id -Config $Config | Where-Object { $_.Archivo -match $ext } | Sort-Object { $_.Archivo -notmatch '(?i)\.msu$' })
                 if (-not $enl.Count) { Err "$kb : the Catalog gave no $(if ($nec.Build -eq 'SQL') { '.exe' } else { '.msu/.cab' }) download link"; continue }
-                $e = $enl[0]
+                # Several files (e.g. checkpoint cumulatives): only the one whose name carries this KB is the right one. Never the first one that comes.
+                $kbN = [string]$kb -replace '\D'
+                $propios = @($enl | Where-Object { $_.Archivo -match "(?i)kb$kbN(?!\d)" })
+                if ($propios.Count) { $e = $propios[0] }
+                elseif ($enl.Count -eq 1) { $e = $enl[0] }
+                else { Err "$kb : the Catalog offers $($enl.Count) files and none carries this KB in its name ($(@($enl | ForEach-Object { $_.Archivo }) -join ', ')). Download the right one by hand"; continue }
                 $dir = Join-Path (Join-Path $Raiz 'Packages') $nec.Build
                 New-Item $dir -ItemType Directory -Force | Out-Null
                 $dest = Join-Path $dir $e.Archivo
                 if ($e.Archivo -notmatch "(?i)kb$([string]$kb -replace '\D')") { $dest = Join-Path $dir ("{0}_{1}" -f $kb, $e.Archivo) }
                 Write-PGLog "${pref}Catalog: downloading $kb ($($sel.Titulo))"
                 $ok = $false; $ultimo = ''
-                for ($i = 0; $i -le [int]$pc.Reintentos -and -not $ok; $i++) {
+                for ($i = 0; $i -le [int]$pc.Reintentos -and -not $ok -and -not (Test-PGParar); $i++) {
                     try {
                         $sha = if ($e.Digest) { $e.Digest } else { '' }
                         $r = Invoke-PGDescarga -Url $e.Url -Destino $dest -Config $Config -Etiqueta $kb -Prefijo $pref -Binario -TotalMin ([int]$pc.TotalMin) -SinDatosSeg ([int]$pc.SinDatosSeg) -DigestBase64 $sha -Algoritmo $e.Algoritmo

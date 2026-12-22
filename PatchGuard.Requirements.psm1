@@ -155,7 +155,7 @@ function Test-PGRequisitosLocal {
     }
     catch { & $add 'Packages already downloaded' 'OK' '0 files' '' }
 
-    foreach ($a in 'config.json', 'prerequisitos.json', 'vigilancia.json', 'baseline.json') {
+    foreach ($a in 'config.json', 'prerequisitos.json', 'vigilancia.json', 'baseline.json', 'soporte.json') {
         $ruta = Join-Path $Raiz $a
         if (-not (Test-Path -LiteralPath $ruta)) { & $add "File $a" 'FAILED' 'does not exist' "Copy $a from the original zip into the PatchGuard folder."; continue }
         try { $null = Get-Content -LiteralPath $ruta -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop; & $add "File $a" 'OK' 'valid JSON' '' }
@@ -272,6 +272,7 @@ function Invoke-PGConReloj {
         while (-not (Wait-Job -Job $job -Timeout 1)) {
             $tick++
             Write-PGAvance ('   {0} [{1}] {2}  (max wait {3} s)' -f $Descripcion, '|/-\'[$tick % 4], (Format-PGReloj ((Get-Date) - $ini)), $LimiteSeg)
+            if (Test-PGParar) { Stop-Job -Job $job; throw "Stopped by you: $Descripcion" }
             if (((Get-Date) - $ini).TotalSeconds -gt $LimiteSeg) { Stop-Job -Job $job; throw "Did not finish in $LimiteSeg s: $Descripcion" }
         }
         Write-PGAvance -Fin

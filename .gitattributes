@@ -1,0 +1,2 @@
+# Batch files need CRLF, also in the release ZIP
+*.cmd -text

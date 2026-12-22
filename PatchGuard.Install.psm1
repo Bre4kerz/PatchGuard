@@ -22,6 +22,7 @@ function Get-PGRolManual {
     if ($Equipo.EsDC) { $r += 'DC' }
     if (@($Equipo.SQL | Where-Object { $_ }).Count) { $r += 'SQL' }
     if ($Equipo.HyperV) { $r += 'Hyper-V' }
+    if ($Equipo.Cluster) { $r += 'Cluster' }
     # They are patched with their own care (maintenance mode, farm, federation): always by hand.
     if ($Equipo.Exchange) { $r += 'Exchange' }
     if ($Equipo.SharePoint) { $r += 'SharePoint' }
@@ -79,7 +80,7 @@ function Show-PGAnalisis {
     $a = @(Get-PGAnalisis $Inventario $Evaluacion)
     $a | Sort-Object Servidor | ConvertTo-PGVista | Format-Table Server, Roles, Windows, DotNet, SQL, Install, Priority -AutoSize -Wrap | Out-String -Width 220 | Write-Host
 
-    $resumen = foreach ($rol in 'IIS', 'ASP.NET', 'SQL', 'Hyper-V', 'DC', 'Exchange', 'SharePoint', 'AD FS', 'DNS', 'RRAS', 'iSCSI', 'OpenSSH', 'No special role') {
+    $resumen = foreach ($rol in 'IIS', 'ASP.NET', 'SQL', 'Hyper-V', 'Cluster', 'DC', 'Exchange', 'SharePoint', 'AD FS', 'DNS', 'RRAS', 'iSCSI', 'OpenSSH', 'No special role') {
         $g = @($a | Where-Object { ($_.Roles -split ', ') -contains $rol })
         [pscustomobject]@{
             Role = $rol; Servers = $g.Count
@@ -125,6 +126,7 @@ function New-PGPlan {
             KB         = $r.KB
             Prioridad  = if (@($cves | Where-Object { $_.Prioridad -eq 'Maximum' }).Count) { 'Maximum' } elseif ($cves.Count -and $r.Prioridad -notin 'Critical') { 'Critical' } else { $r.Prioridad }
             CVEsVigilados = (@($cves | ForEach-Object { $_.CVE } | Sort-Object -Unique) -join ', ')
+            Cluster    = [string]$e.ClusterNombre
         }
     }
     $filas = @($filas | Sort-Object Anillo, Servidor, Componente)
@@ -150,6 +152,54 @@ function Test-PGObjetivoSospechoso {
     $false
 }
 
+# Your own checks for a server (checks.json). What is badly written is skipped with a warning.
+function Get-PGPruebasPropias {
+    param([string]$Servidor, [switch]$Callado)
+    $ruta = Join-Path $script:Raiz 'checks.json'
+    if (-not (Test-Path -LiteralPath $ruta)) { return }
+    try { $j = Get-Content -LiteralPath $ruta -Raw -Encoding UTF8 | ConvertFrom-Json } catch { throw "checks.json is not valid JSON: $($_.Exception.Message)" }
+    foreach ($c in @($j.Checks | Where-Object { $_ })) {
+        $tipo = ([string]$c.Type).ToLower(); $valor = [string]$c.Value
+        $mal = if (-not $c.Server) { 'Server is missing' } elseif (-not $valor) { 'Value is missing' }
+            elseif ($tipo -notin 'url', 'port', 'service', 'file', 'script') { "Type '$($c.Type)' does not exist (url, port, service, file, script)" }
+            elseif ($tipo -eq 'url' -and $valor -notmatch '^https?://[^/]+') { 'the url must start with http:// or https://' }
+            elseif ($tipo -eq 'port' -and $valor -notmatch '^(.+:)?\d{1,5}$') { 'the port must be 8080 or server:8080' }
+            elseif ($tipo -eq 'script' -and $valor -notmatch '^[A-Za-z]:\\.+\.ps1$') { 'the script must be a .ps1 with a local path of the server (C:\...)' }
+        if ($mal) { if (-not $Callado) { Write-PGLog "checks.json: '$($c.Name)' skipped, $mal" 'WARN' }; continue }
+        if ($Servidor -notlike [string]$c.Server) { continue }
+        @{ Nombre = $(if ($c.Name) { [string]$c.Name } else { "$tipo $valor" }); Tipo = $tipo; Valor = $valor; Contiene = [string]$c.Contains }
+    }
+}
+
+# What each job on the server needs to compare services and do the checks.
+function Get-PGValidacionJob {
+    param([string]$Servidor, $Config)
+    $val = Get-PGValidacionConfig $Config
+    @{ Ignorar = @($val.Ignorar); Criticos = @($val.Criticos); EsperaMin = $val.EsperaMin; Servicios = $val.Servicios; Salud = $val.Salud; Pruebas = @(if ($val.Salud) { Get-PGPruebasPropias $Servidor -Callado }) }
+}
+
+# What is compared after patching (config.json -> Instalacion.Validacion). All optional.
+function Get-PGValidacionConfig {
+    param($Config)
+    $d = [ordered]@{
+        Servicios = $true; Salud = $true; EsperaMin = 5
+        # They stop by themselves or are paused by PatchGuard: not running is normal.
+        Ignorar = @('sppsvc', 'gupdate*', 'edgeupdate*', 'GoogleUpdater*', 'MapsBroker', 'TrustedInstaller', 'wuauserv', 'UsoSvc', 'WaaSMedicSvc', 'BITS', 'DoSvc', 'clr_optimization*', 'RemoteRegistry', 'CDPSvc', 'tiledatamodelsvc', 'msiserver', 'InstallService')
+        # Critical services per role: compared even if they are not automatic, and listed first.
+        Criticos = @('NTDS', 'Netlogon', 'Kdc', 'DNS', 'DFSR', 'ADWS', 'DHCPServer', 'LanmanServer', 'W3SVC', 'WAS', 'MSSQLSERVER', 'MSSQL$*', 'SQLSERVERAGENT', 'SQLAgent$*', 'vmms', 'ClusSvc', 'adfssrv', 'MSExchange*', 'SPTimerV4', 'CertSvc', 'IAS', 'TermService', 'WinTarget', 'RemoteAccess')
+    }
+    $v = $null
+    if ($Config -and $Config.PSObject.Properties['Instalacion'] -and $Config.Instalacion.PSObject.Properties['Validacion']) { $v = $Config.Instalacion.Validacion }
+    if ($v) {
+        if ($v.PSObject.Properties['Servicios'] -and $null -ne $v.Servicios) { $d.Servicios = [bool]$v.Servicios }
+        if ($v.PSObject.Properties['Salud'] -and $null -ne $v.Salud) { $d.Salud = [bool]$v.Salud }
+        if ($v.PSObject.Properties['EsperaMin'] -and $null -ne $v.EsperaMin) { $d.EsperaMin = [double]$v.EsperaMin }
+        # The lists of config.json are added to the default ones.
+        foreach ($k in 'Ignorar', 'Criticos') { if ($v.PSObject.Properties[$k]) { $d[$k] = @(@($d[$k]) + @($v.$k) | Where-Object { $_ } | Select-Object -Unique) } }
+    }
+    [pscustomobject]$d
+}
+
 # Automatic approval settings (config.json -> Instalacion.Auto). All optional.
 function Get-PGAutoConfig {
     param($Config)
@@ -172,7 +222,7 @@ function Get-PGAutoConfig {
 #  - Auto.Excluir: never assigned nor approved. A suspicious target is not approved either.
 # Without -Aplicar it only shows what it would do.
 function Set-PGAprobacionAuto {
-    param([string]$Plan, $Config, [switch]$Aplicar)
+    param([string]$Plan, $Config, [switch]$Aplicar, [switch]$SoloFilas)
     $filas = @(Import-PGCsv $Plan)
     if (-not $filas.Count) { throw 'The plan is empty.' }
     foreach ($f in $filas) { if (-not $f.PSObject.Properties['Nota']) { $f | Add-Member -NotePropertyName Nota -NotePropertyValue '' } }
@@ -214,6 +264,8 @@ function Set-PGAprobacionAuto {
         }
         $f.Aprobar = 'YES'; $aprobadas++
     }
+    # The window only wants the proposal, to show it before saving anything.
+    if ($SoloFilas) { return $filas }
 
     # Resumen
     $res = foreach ($g in ($filas | Where-Object { $_.Anillo -match '^\d+$' } | Group-Object Anillo | Sort-Object { [int]$_.Name })) {
@@ -372,13 +424,79 @@ function Set-PGEstado {
     $Registro.Detalle = $Detalle
     $otros = @(Get-PGEstado | Where-Object { $_.Job -ne $Registro.Job })
     @($otros + $Registro) | Export-PGCsv (Join-Path $script:Raiz 'Data\installation.csv')
-    $nivel = if ($Estado -in 'FAILED', 'ABORTED', 'DID NOT START', 'NOT REACHED', 'INTERRUPTED', 'NO RESULT', 'REBOOT', 'PRE-REBOOT', 'REBOOT PENDING', 'READY TO CONTINUE') { 'WARN' } else { 'INFO' }
+    $nivel = if ($Estado -in 'FAILED', 'ABORTED', 'DID NOT START', 'NOT REACHED', 'INTERRUPTED', 'NO RESULT', 'REBOOT', 'PRE-REBOOT', 'REBOOT PENDING', 'READY TO CONTINUE', 'FAILED REBOOT', 'SERVICES DOWN', 'SERVICES UNKNOWN') { 'WARN' } else { 'INFO' }
     Write-PGLog "$($Registro.Servidor): $Estado $Detalle" $nivel
+    Send-PGEvento 'estado' @{ Servidor = [string]$Registro.Servidor; Estado = $Estado; Detalle = $Detalle }
 }
 
 function Get-PGRegistro {
     param([string]$Plan, [string]$Servidor)
     @(Get-PGEstado | Where-Object { $_.Plan -eq $Plan -and $_.Servidor -eq $Servidor } | Sort-Object Inicio) | Select-Object -Last 1
+}
+
+# Last record of a server in ANY plan: a new plan must not hide what the previous one left half done.
+function Get-PGUltimoRegistro {
+    param([string]$Servidor)
+    @(Get-PGEstado | Where-Object { $_.Servidor -eq $Servidor } | Sort-Object Inicio, Job) | Select-Object -Last 1
+}
+
+# States that still need something (a reboot or a verification) before that server can be considered done.
+$script:EstadosAbiertos = 'LAUNCHED', 'NO RESULT', 'REBOOT', 'PRE-REBOOT', 'REBOOT PENDING', 'INSTALLED', 'NOT REACHED', 'FAILED REBOOT', 'SERVICES DOWN', 'SERVICES UNKNOWN', 'ROLLBACK DONE'
+
+# State of each server for the rack of the menus: the ones of the last plan and, the rest, what the last analysis said of them.
+# It only reads local files (the plan, Data\installation.csv and Data\last_analysis.csv).
+function Get-PGTablero {
+    $vacio = [pscustomobject]@{ Plan = ''; Analisis = ''; Servidores = @() }
+    try {
+        $plan = Get-PGUltimoPlan
+        $nombre = if ($plan) { Split-Path $plan -Leaf } else { '' }
+        $porSrv = @{}
+        foreach ($g in @(Get-PGEstado | Group-Object Servidor)) { $porSrv[$g.Name] = @($g.Group | Sort-Object Inicio, Job) }
+        $lista = @(if ($plan) { Import-PGCsv $plan | Where-Object { $_.Accion -eq 'Install' } | Select-Object -ExpandProperty Servidor -Unique })
+        # What an earlier plan left half done is also shown.
+        $lista = @($lista) + @(Get-PGPorVerificar -Todos | ForEach-Object { $_.Servidor }) | Select-Object -Unique | Sort-Object
+        $ana = @{}; $fecha = $null
+        $rutaAna = Join-Path (Join-Path $script:Raiz 'Data') 'last_analysis.csv'
+        if (Test-Path $rutaAna) { foreach ($a in @(Import-PGCsv $rutaAna)) { $ana[[string]$a.Servidor] = $a; $fecha = [datetime]$a.Fecha } }
+        $lista = @(@($lista) + @($ana.Keys) | Where-Object { $_ } | Select-Object -Unique | Sort-Object)
+        $enPlan = @{}; if ($plan) { foreach ($f in @(Import-PGCsv $plan | Where-Object { $_.Accion -eq 'Install' })) { $enPlan[[string]$f.Servidor] = $true } }
+        $srv = foreach ($n in $lista) {
+            $u = if ($porSrv.ContainsKey($n)) { $porSrv[$n][-1] }
+            # A finished record of an earlier plan says nothing about the patches of this one.
+            if ($u -and $u.Plan -ne $nombre -and $u.Estado -notin $script:EstadosAbiertos) { $u = $null }
+            $e = if (-not $u) { 'PENDING' } else {
+                switch -Regex ($u.Estado) {
+                    '^VERIFIED$' { 'VERIFIED'; break }
+                    '^ROLLED BACK$' { 'ROLLBACK'; break }
+                    '^SERVICES' { 'SERVICES'; break }
+                    'REBOOT' { 'REBOOT'; break }
+                    '^(LAUNCHED|NO RESULT)$' { 'WORKING'; break }
+                    '^(INSTALLED|ROLLBACK DONE)$' { 'VERIFY'; break }
+                    '^READY TO CONTINUE$' { 'CONTINUE'; break }
+                    '^(FAILED|ABORTED|DID NOT START|INTERRUPTED|NOT REACHED)$' { 'FAILED'; break }
+                    default { 'PENDING' }
+                }
+            }
+            # The analysis decides for servers without a record, and for finished ones if it is more recent (e.g. next month's patch came out).
+            $a = $ana[$n]
+            if ($a -and ((-not $u -and (-not $enPlan[$n] -or $a.Estado -notin 'NO ACCESS', 'REVIEW')) -or ($u -and $u.Estado -eq 'VERIFIED' -and $fecha -gt [datetime]$u.Inicio -and $a.Estado -in 'EXPOSED', 'OUTDATED', 'REBOOT'))) {
+                $e = switch ($a.Estado) { 'UP TO DATE' { 'OK' } 'UNSUPPORTED' { 'NO PATCH' } 'REVIEW' { 'REVIEW' } 'NO ACCESS' { 'NO ACCESS' } 'REBOOT' { 'REBOOT' } default { 'PENDING' } }
+            }
+            [pscustomobject]@{ Nombre = $n; Estado = $e; Detalle = $(if ($u) { [string]$u.Detalle } elseif ($a) { [string]$a.Detalle } else { '' }) }
+        }
+        [pscustomobject]@{ Plan = $nombre; Analisis = $(if ($fecha) { $fecha.ToString('dd/MM HH:mm') } else { '' }); Servidores = @($srv) }
+    }
+    catch { $vacio }
+}
+
+# Records to verify: only the last one of each server. Without -Todos, only those of that plan.
+function Get-PGPorVerificar {
+    param([string]$Plan, [switch]$Todos)
+    $nombre = if ($Plan) { Split-Path $Plan -Leaf } else { '' }
+    foreach ($g in @(Get-PGEstado | Where-Object { $Todos -or $_.Plan -eq $nombre } | Group-Object Servidor)) {
+        $u = $g.Group | Sort-Object Inicio, Job | Select-Object -Last 1
+        if ($u.Estado -in $script:EstadosAbiertos) { $u }
+    }
 }
 
 # Previous rings must be verified.
@@ -391,7 +509,7 @@ function Get-PGFallidos {
         if ($f.Anillo -notmatch '^\d+$' -or $vistos.ContainsKey($f.Servidor)) { continue }
         $vistos[$f.Servidor] = $true
         $reg = Get-PGRegistro $nombre $f.Servidor
-        if ($reg -and $reg.Estado -in 'FAILED', 'DID NOT START', 'ABORTED', 'INTERRUPTED', 'NOT REACHED') {
+        if ($reg -and $reg.Estado -in 'FAILED', 'DID NOT START', 'ABORTED', 'INTERRUPTED', 'NOT REACHED', 'FAILED REBOOT', 'SERVICES DOWN', 'SERVICES UNKNOWN') {
             [pscustomobject]@{ Servidor = $f.Servidor; Anillo = $f.Anillo; Estado = $reg.Estado; Detalle = $reg.Detalle }
         }
     }
@@ -450,18 +568,14 @@ function Get-PGBloqueoAnillo {
 # Alert box: servers that must be rebooted before installing any other patch.
 # Servers whose last record says a reboot is needed before anything else is installed.
 function Get-PGReinicioPendiente {
-    param([string]$Plan)
-    if (-not $Plan) { return }
-    $nombre = Split-Path $Plan -Leaf
-    $ultimos = foreach ($g in @(Get-PGEstado | Where-Object { $_.Plan -eq $nombre } | Group-Object Servidor)) {
-        $g.Group | Sort-Object Inicio | Select-Object -Last 1
-    }
-    @($ultimos | Where-Object { $_.Estado -in 'REBOOT', 'PRE-REBOOT', 'REBOOT PENDING' })
+    param([string]$Plan, [switch]$Todos)
+    if (-not $Plan -and -not $Todos) { return }
+    @(Get-PGPorVerificar -Plan $Plan -Todos:$Todos | Where-Object { $_.Estado -in 'REBOOT', 'PRE-REBOOT', 'REBOOT PENDING', 'FAILED REBOOT' })
 }
 
 function Show-PGAlertaReinicio {
-    param([string]$Plan)
-    $r = @(Get-PGReinicioPendiente $Plan)
+    param([string]$Plan, [switch]$Todos)
+    $r = @(Get-PGReinicioPendiente $Plan -Todos:$Todos)
     if (-not $r.Count) { return }
     $linea = '=' * 78
     Write-Host ''
@@ -470,11 +584,11 @@ function Show-PGAlertaReinicio {
     Write-Host ' (installing on top of a pending one can fail on reboot, e.g. 0x800f0840)' -ForegroundColor Red
     Write-Host $linea -ForegroundColor Red
     foreach ($x in $r) {
-        $motivo = if ($x.Estado -eq 'PRE-REBOOT') { 'More patches remain to be installed after the reboot' } else { 'Reboot when finished' }
+        $motivo = switch ($x.Estado) { 'PRE-REBOOT' { 'More patches remain to be installed after the reboot' } 'FAILED REBOOT' { 'One patch failed, but an earlier one is installed and waits for the reboot' } default { 'Reboot when finished' } }
         Write-Host (' {0,-14} {1}' -f $x.Servidor, $motivo) -ForegroundColor Yellow
         Write-Host ('                {0}' -f $x.Detalle) -ForegroundColor Gray
     }
-    Write-Host ' Reboot them in your window: option T schedules a reboot task (you choose date, time and servers).' -ForegroundColor Cyan
+    Write-Host ' Reboot them in your window: option T reboots them NOW or at the date and time you choose.' -ForegroundColor Cyan
     Write-Host ' After rebooting: option 7 (Verify). If patches are missing, install the ring again.' -ForegroundColor Cyan
     Write-Host $linea -ForegroundColor Red
     Write-Host ''
@@ -482,7 +596,8 @@ function Show-PGAlertaReinicio {
 
 #region Scheduled reboots --------------------------------------------------------
 # A reboot is never launched by PatchGuard by itself: it is only a task that YOU create for a date and time you choose.
-# It uses a one-time task on the server (SYSTEM) that runs shutdown.exe with a 2-minute warning (shutdown /a cancels it).
+# It uses a one-time task on the server (SYSTEM) that runs Reboot-Local.ps1: if nothing is being installed at that moment it calls
+# shutdown.exe with a 2-minute warning (shutdown /a cancels it); if something is, it does not reboot and says why in reboot.log.
 
 $script:TareaReinicio = 'PatchGuard_Reboot'
 
@@ -502,18 +617,19 @@ function Convert-PGFechaHora {
 }
 
 function Get-PGXmlReinicio {
-    param([datetime]$Cuando)
-    $ini = $Cuando.ToString('yyyy-MM-ddTHH:mm:00')
-    $fin = $Cuando.AddHours(1).ToString('yyyy-MM-ddTHH:mm:00')
-    $args2 = '/r /t 120 /c &quot;PatchGuard: scheduled reboot after patching&quot; /d p:2:17'
+    param([datetime]$Cuando, [int]$EsperaMin = 0, [int]$AvisoSeg = 120, [switch]$Ahora)
+    # NOW: a start date already past, so it only runs when it is ordered (schtasks /Run); the end date makes Windows delete it later.
+    $ini = if ($Ahora) { '2020-01-01T00:00:00' } else { $Cuando.ToString('yyyy-MM-ddTHH:mm:00') }
+    $fin = $Cuando.AddHours($(if ($Ahora) { 24 } else { 1 })).ToString('yyyy-MM-ddTHH:mm:00')
+    $args2 = "-NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\PatchGuard\_reboot\Reboot-Local.ps1 -EsperaMin $EsperaMin -AvisoSeg $AvisoSeg"
 @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>PatchGuard: scheduled reboot after patching (created by hand, one time)</Description></RegistrationInfo>
+  <RegistrationInfo><Description>PatchGuard: reboot after patching (created by hand, one time)</Description></RegistrationInfo>
   <Triggers><TimeTrigger><StartBoundary>$ini</StartBoundary><EndBoundary>$fin</EndBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
   <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
-  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>false</StartWhenAvailable><ExecutionTimeLimit>PT10M</ExecutionTimeLimit><DeleteExpiredTaskAfter>P1D</DeleteExpiredTaskAfter><Enabled>true</Enabled></Settings>
-  <Actions Context="Author"><Exec><Command>shutdown.exe</Command><Arguments>$args2</Arguments></Exec></Actions>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>false</StartWhenAvailable><ExecutionTimeLimit>PT$($EsperaMin + 15)M</ExecutionTimeLimit><DeleteExpiredTaskAfter>P1D</DeleteExpiredTaskAfter><Enabled>true</Enabled></Settings>
+  <Actions Context="Author"><Exec><Command>powershell.exe</Command><Arguments>$args2</Arguments></Exec></Actions>
 </Task>
 "@
 }
@@ -525,19 +641,37 @@ function Get-PGReinicios {
 
 # Creates (or replaces) the reboot task on one server and checks that it really exists. Returns Ok and Detail.
 function New-PGTareaReinicio {
-    param([string]$Servidor, [string]$DNS, [datetime]$Cuando, [string]$Plan = '')
+    param([string]$Servidor, [string]$DNS, [datetime]$Cuando = (Get-Date), [string]$Plan = '', [int]$EsperaMin = 0, [switch]$Ahora)
     if (-not (Test-PGDNSValido $DNS)) { return [pscustomobject]@{ Ok = $false; Detalle = "Invalid DNS name: '$DNS'" } }
-    if ($Cuando -le (Get-Date).AddMinutes(1)) { return [pscustomobject]@{ Ok = $false; Detalle = 'The date and time must be in the future' } }
+    if (-not $Ahora -and $Cuando -le (Get-Date).AddMinutes(1)) { return [pscustomobject]@{ Ok = $false; Detalle = 'The date and time must be in the future' } }
+    $act = Get-PGTrabajoActivo $DNS
+    if ($act) { return [pscustomobject]@{ Ok = $false; Detalle = "Something is being installed on it right now ($($act.Mensaje)). Schedule the reboot when it finishes" } }
+    try {
+        Protect-PGCarpeta (Get-PGRutaRemota $DNS)
+        $dr = Join-Path (Get-PGRutaRemota $DNS) '_reboot'
+        Protect-PGCarpeta $dr
+        foreach ($x in 'Reboot-Local.ps1', 'Health-Local.ps1') { Copy-Item (Join-Path $script:Raiz $x) $dr -Force -ErrorAction Stop }
+    }
+    catch { return [pscustomobject]@{ Ok = $false; Tarea = $true; Detalle = "Could not copy Reboot-Local.ps1: $($_.Exception.Message)" } }
     $xml = Join-Path ([IO.Path]::GetTempPath()) ('pg_reboot_{0}.xml' -f [guid]::NewGuid().ToString('N'))
     try {
-        Set-Content -LiteralPath $xml -Value (Get-PGXmlReinicio $Cuando) -Encoding Unicode
+        Set-Content -LiteralPath $xml -Value (Get-PGXmlReinicio $Cuando $EsperaMin $(if ($Ahora) { $script:AvisoAhoraSeg } else { 120 }) -Ahora:$Ahora) -Encoding Unicode
         $c = Invoke-PGSchtasks '/Create', '/S', $DNS, '/TN', $script:TareaReinicio, '/XML', $xml, '/F'
-        if ($c.Codigo -ne 0) { return [pscustomobject]@{ Ok = $false; Detalle = "schtasks /Create: $($c.Salida)" } }
+        if ($c.Codigo -ne 0) { return [pscustomobject]@{ Ok = $false; Tarea = $true; Detalle = "schtasks /Create: $($c.Salida)" } }
         $q = Invoke-PGSchtasks '/Query', '/S', $DNS, '/TN', $script:TareaReinicio, '/FO', 'LIST'
-        if ($q.Codigo -ne 0) { return [pscustomobject]@{ Ok = $false; Detalle = "The task was created but could not be read back: $($q.Salida)" } }
+        if ($q.Codigo -ne 0) { return [pscustomobject]@{ Ok = $false; Tarea = $true; Detalle = "The task was created but could not be read back: $($q.Salida)" } }
+        if ($Ahora) {
+            $x = Invoke-PGSchtasks '/Run', '/S', $DNS, '/TN', $script:TareaReinicio
+            if ($x.Codigo -ne 0) { return [pscustomobject]@{ Ok = $false; Tarea = $true; Detalle = "schtasks /Run: $($x.Salida)" } }
+        }
     }
     finally { Remove-Item -LiteralPath $xml -Force -ErrorAction SilentlyContinue }
     $otros = @(Get-PGReinicios | Where-Object { $_.Servidor -ne $Servidor })
+    if ($Ahora) {
+        # It takes the place of the reboot that was scheduled for that server, if there was one.
+        if (Test-Path (Join-Path (Join-Path $script:Raiz 'Data') 'reboots.csv')) { $otros | Export-PGCsv (Join-Path (Join-Path $script:Raiz 'Data') 'reboots.csv') }
+        return [pscustomobject]@{ Ok = $true; Detalle = "Reboot ordered: it checks what works, warns the users and reboots $script:AvisoAhoraSeg seconds later (shutdown /a on the server cancels it)" }
+    }
     @($otros + [pscustomobject]@{ Servidor = $Servidor; DNS = $DNS; Fecha = $Cuando.ToString('yyyy-MM-dd HH:mm'); Creado = (Get-Date -Format s); Plan = $(if ($Plan) { Split-Path $Plan -Leaf } else { '' }) }) |
         Export-PGCsv (Join-Path (Join-Path $script:Raiz 'Data') 'reboots.csv')
     [pscustomobject]@{ Ok = $true; Detalle = "Reboot scheduled for $($Cuando.ToString('yyyy-MM-dd HH:mm')) (server local time)" }
@@ -551,6 +685,205 @@ function Remove-PGTareaReinicio {
     if ($c.Codigo -ne 0 -and -not $ya) { return [pscustomobject]@{ Ok = $false; Detalle = "schtasks /Delete: $($c.Salida)" } }
     @(Get-PGReinicios | Where-Object { $_.Servidor -ne $Servidor }) | Export-PGCsv (Join-Path (Join-Path $script:Raiz 'Data') 'reboots.csv')
     [pscustomobject]@{ Ok = $true; Detalle = $(if ($ya) { 'There was no task on the server (record removed)' } else { 'Scheduled reboot cancelled' }) }
+}
+
+# Takes a reboot task that has already been done out of the list.
+function Remove-PGReinicioPasado {
+    param([string]$Servidor)
+    $r = @(Get-PGReinicios)
+    $quedan = @($r | Where-Object { $_.Servidor -ne $Servidor -or [datetime]$_.Fecha -gt (Get-Date) })
+    if ($quedan.Count -ne $r.Count) { $quedan | Export-PGCsv (Join-Path (Join-Path $script:Raiz 'Data') 'reboots.csv') }
+}
+
+#endregion
+
+#region Reboot now -----------------------------------------------------------------
+# Option T with NOW: you choose the servers and confirm. The ordinary ones go together; DC, SQL, Exchange and cluster nodes, one at a
+# time and only when the previous one is back; Hyper-V hosts after all of them (their VMs stop); and this machine, the last one.
+
+$script:AvisoAhoraSeg = 30
+
+# True if that server is the machine where PatchGuard is running.
+function Test-PGEsEstaMaquina {
+    param([string]$Servidor, [string]$DNS)
+    $yo = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { [Environment]::MachineName }
+    foreach ($x in $Servidor, $DNS) {
+        if (-not $x) { continue }
+        if ($x -match '^\d{1,3}(\.\d{1,3}){3}$') {
+            if ($x -like '127.*') { return $true }
+            try { if (@([Net.Dns]::GetHostAddresses([Net.Dns]::GetHostName()) | ForEach-Object { $_.ToString() }) -contains $x) { return $true } } catch { }
+        }
+        elseif ($x.Split('.')[0] -ieq $yo -or $x -ieq 'localhost') { return $true }
+    }
+    $false
+}
+
+# Name of the Hyper-V host of this machine, if it is a virtual machine; empty if it is not (or it cannot be known).
+function Get-PGHostFisico {
+    try { ([string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters' -ErrorAction Stop).PhysicalHostName).Split('.')[0] } catch { '' }
+}
+
+# True if Windows says that this machine has a reboot pending (whoever installed the patch).
+function Test-PGReinicioLocal {
+    try { (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') } catch { $false }
+}
+
+# Order of the reboots. Equipos: live inventory of the chosen servers. Roles: name -> roles known before (plan or last inventory).
+# Grupo: ALL (together), ONE (one at a time), HOST (Hyper-V, after the rest), SELF (this machine, last) or OUT (left out, with the reason).
+function Get-PGOrdenReinicio {
+    param($Equipos, [hashtable]$Roles = @{}, [string]$HostFisico = '')
+    $clusters = @{}
+    $lista = foreach ($e in @($Equipos)) {
+        $rol = @(@(Get-PGRoles $e) + @(([string]$Roles[[string]$e.Nombre]) -split ',\s*') | Where-Object { $_ } | Select-Object -Unique)
+        $criticos = @($rol | Where-Object { $_ -in 'DC', 'SQL', 'Hyper-V', 'Cluster', 'Exchange' })
+        $yo = Test-PGEsEstaMaquina $e.Nombre $e.DNS
+        $g = if ($yo) { 'SELF' } elseif ($rol -contains 'Hyper-V') { 'HOST' } elseif ($criticos.Count) { 'ONE' } else { 'ALL' }
+        $m = ''
+        if (-not $e.Build) { $g = 'OUT'; $m = "no access: $($e.Error)" }
+        elseif (-not $yo -and $HostFisico -and $rol -contains 'Hyper-V' -and ([string]$e.Nombre) -ieq $HostFisico) { $g = 'OUT'; $m = 'this machine is a VM on that host: rebooting it now would cut PatchGuard halfway. Schedule it with a date (option T)' }
+        else { $act = Get-PGTrabajoActivo $e.DNS $e.UltimoArranque; if ($act) { $g = 'OUT'; $m = "something is being installed on it ($($act.Mensaje))" } }
+        [pscustomobject]@{ Servidor = [string]$e.Nombre; DNS = [string]$e.DNS; Roles = $rol; Criticos = $criticos; Cluster = [string]$e.ClusterNombre; Arranque = $e.UltimoArranque; Grupo = $g; Motivo = $m }
+    }
+    $orden = @{ ALL = 0; ONE = 1; HOST = 2; SELF = 3; OUT = 4 }
+    foreach ($x in @($lista | Sort-Object @{ Expression = { $orden[$_.Grupo] } }, @{ Expression = { $_.Roles -contains 'DC' } }, Servidor)) {
+        if ($x.Grupo -ne 'OUT' -and $x.Roles -contains 'Cluster') {
+            $c = if ($x.Cluster) { $x.Cluster } else { '(unnamed)' }
+            if ($clusters.ContainsKey($c)) { $x.Grupo = 'OUT'; $x.Motivo = "another node of the same cluster ($c) reboots now: $($clusters[$c]). Verify it first and repeat with this one" }
+            else { $clusters[$c] = $x.Servidor }
+        }
+        $x
+    }
+}
+
+# Asks a server how it is: port 445, boot time, services it needs to be useful again, and the last line of reboot.log.
+# It runs in its own thread: a server that is going down can leave the question without an answer for a long time.
+$script:SondaReinicio = {
+    param([string]$DNS, [string[]]$Servicios, [string]$RutaLog)
+    $r = @{ SMB = $false; Arranque = $null; Faltan = @(); Log = '' }
+    $c = New-Object Net.Sockets.TcpClient
+    try { $a = $c.BeginConnect($DNS, 445, $null, $null); $r.SMB = $a.AsyncWaitHandle.WaitOne(2000, $false) -and $c.Connected } catch { } finally { $c.Close() }
+    if (-not $r.SMB) { return $r }
+    try { $r.Log = [string](Get-Content -LiteralPath $RutaLog -Tail 1 -ErrorAction Stop) } catch { }
+    try {
+        $os = Get-WmiObject Win32_OperatingSystem -ComputerName $DNS -ErrorAction Stop
+        $r.Arranque = $os.ConvertToDateTime($os.LastBootUpTime)
+        foreach ($s in $Servicios) { if (@(Get-WmiObject Win32_Service -ComputerName $DNS -Filter "Name='$s' AND State<>'Running'" -ErrorAction Stop).Count) { $r.Faltan += $s } }
+    }
+    catch { }
+    $r
+}
+
+function Get-PGLogReinicio {
+    param([string]$DNS)
+    try { [string](Get-Content -LiteralPath (Join-Path (Join-Path (Get-PGRutaRemota $DNS) '_reboot') 'reboot.log') -Tail 1 -ErrorAction Stop) } catch { '' }
+}
+
+# Orders the reboot of one server right now. The task does it (with its "is something being installed" check); if the task cannot be
+# created (an antivirus/XDR can block it) and you accepted it, shutdown.exe asks for it directly.
+function Send-PGReinicio {
+    param($Servidor, [scriptblock]$PreguntarDirecto)
+    $Servidor | Add-Member -NotePropertyName LogAntes -NotePropertyValue (Get-PGLogReinicio $Servidor.DNS) -Force
+    $o = New-PGTareaReinicio -Servidor $Servidor.Servidor -DNS $Servidor.DNS -Ahora
+    if (-not $o.Ok -and $o.Tarea) {
+        Write-PGLog "$($Servidor.Servidor): the reboot task could not be used. $($o.Detalle)" 'WARN'
+        if ($PreguntarDirecto -and (& $PreguntarDirecto)) { $o = Invoke-PGShutdown $Servidor.DNS (Test-PGEsEstaMaquina $Servidor.Servidor $Servidor.DNS) }
+    }
+    Write-PGLog "$($Servidor.Servidor): $($o.Detalle)" $(if ($o.Ok) { 'INFO' } else { 'WARN' })
+    [bool]$o.Ok
+}
+
+function Invoke-PGShutdown {
+    param([string]$DNS, [bool]$Local)
+    if (-not (Test-PGDNSValido $DNS)) { return [pscustomobject]@{ Ok = $false; Detalle = "Invalid DNS name: '$DNS'" } }
+    if ($global:PGDemo) { return (Invoke-PGDemoReinicio $DNS) }
+    $a = @('/r', '/t', "$script:AvisoAhoraSeg", '/c', 'PatchGuard: reboot after patching', '/d', 'p:2:17')
+    if (-not $Local) { $a = @('/m', "\\$DNS") + $a }
+    $ErrorActionPreference = 'Continue'
+    $s = (& shutdown.exe @a 2>&1 | Out-String).Trim()
+    $c = $LASTEXITCODE
+    # 1190 / 1115: a shutdown was already in progress.
+    if ($c -in 0, 1190, 1115) { [pscustomobject]@{ Ok = $true; Detalle = 'Reboot ordered directly (shutdown)' } }
+    else { [pscustomobject]@{ Ok = $false; Detalle = "shutdown returned $c. $s" } }
+}
+
+# Waits until those servers have rebooted and answer again, showing what is missing. Returns the ones that did not make it.
+function Wait-PGRegreso {
+    param($Servidores, [double]$LimiteMin = 45, [double]$CadaSeg = 5)
+    $ini = Get-Date
+    $trab = @(foreach ($s in @($Servidores)) {
+        $sv = @(); if ($s.Roles -contains 'DC') { $sv += 'NTDS', 'Netlogon' }; if ($s.Roles -contains 'Cluster') { $sv += 'ClusSvc' }; if ($s.Roles -contains 'Hyper-V') { $sv += 'vmms' }
+        [pscustomobject]@{ S = $s; Servicios = $sv; Fase = 'shutting down'; Bajo = $false; Vistas = 0; Listo = $false; Mal = ''; PS = $null; H = $null; Desde = [datetime]::MinValue }
+    })
+    $soltar = $false
+    try {
+        while (-not $soltar) {
+            $abiertos = @($trab | Where-Object { -not $_.Listo -and -not $_.Mal })
+            if (-not $abiertos.Count) { break }
+            if (((Get-Date) - $ini).TotalMinutes -ge $LimiteMin) { foreach ($t in $abiertos) { $t.Mal = "did not come back in $LimiteMin min ($($t.Fase))" }; break }
+            foreach ($t in $abiertos) {
+                if (-not $t.PS) {
+                    if (((Get-Date) - $t.Desde).TotalSeconds -lt $CadaSeg) { continue }
+                    $log = ''; try { $log = Join-Path (Join-Path (Get-PGRutaRemota $t.S.DNS) '_reboot') 'reboot.log' } catch { }
+                    $t.PS = [powershell]::Create().AddScript($script:SondaReinicio.ToString()).AddParameter('DNS', $t.S.DNS).AddParameter('Servicios', $t.Servicios).AddParameter('RutaLog', $log)
+                    $t.Desde = Get-Date; $t.H = $t.PS.BeginInvoke(); continue
+                }
+                if (-not $t.H.IsCompleted) {
+                    # Without an answer for a minute: it is dropped (without waiting for it) and asked again.
+                    if (((Get-Date) - $t.Desde).TotalSeconds -gt 60) { try { [void]$t.PS.BeginStop($null, $null) } catch { }; $t.PS = $null; $t.H = $null }
+                    continue
+                }
+                $r = $null; try { $r = @($t.PS.EndInvoke($t.H))[-1] } catch { }
+                $t.PS.Dispose(); $t.PS = $null; $t.H = $null
+                if (-not $r) { continue }
+                if (-not $r.SMB) { if (-not $t.Bajo) { $t.Bajo = $true; Write-PGAvance -Fin; Write-PGLog "$($t.S.Servidor): it went down, waiting for it to come back" }; $t.Vistas = 0; $t.Fase = 'restarting'; continue }
+                if (-not $t.Bajo -and $r.Log -and $r.Log -ne $t.S.LogAntes -and $r.Log -match 'NOT REBOOTED: (.+)$') { $t.Mal = "not rebooted: $($Matches[1])"; continue }
+                if (-not $t.Bajo -and $r.Log -and $r.Log -ne $t.S.LogAntes -and $r.Log -match 'shutdown returned (\d+)' -and $Matches[1] -notin '0', '1190', '1115') { $t.Mal = "Windows refused the reboot (shutdown returned $($Matches[1]))"; continue }
+                $nuevo = if ($r.Arranque -and $t.S.Arranque) { ([datetime]$r.Arranque - [datetime]$t.S.Arranque).TotalSeconds -gt 60 } else { $t.Bajo }
+                if (-not $nuevo) { continue }
+                $t.Bajo = $true
+                if ($r.Faltan.Count) { $t.Fase = "starting $($r.Faltan -join ', ')"; $t.Vistas = 0; continue }
+                # Two answers in a row: Windows can restart again while it finishes configuring the patch.
+                $t.Fase = 'starting'; $t.Vistas++
+                if ($t.Vistas -ge 2) { $t.Listo = $true; Write-PGAvance -Fin; Write-PGLog "$($t.S.Servidor): rebooted and back$(if ($r.Arranque) { " (boot of $(([datetime]$r.Arranque).ToString('HH:mm')))" } else { ' (its boot time could not be read)' })" }
+            }
+            $ya = @($trab | Where-Object { $_.Listo }).Count
+            $falta = @($trab | Where-Object { -not $_.Listo -and -not $_.Mal } | ForEach-Object { "$($_.S.Servidor) ($($_.Fase))" })
+            if ($falta.Count) { Write-PGAvance ('   Back {0} {1} of {2}  {3}  Q = stop waiting  |  {4}' -f (Get-PGBarraDescarga (100 * $ya / $trab.Count)), $ya, $trab.Count, (Format-PGReloj ((Get-Date) - $ini)), ($falta -join ', ')) }
+            if ($global:PGSink) { $soltar = Test-PGParar; foreach ($t in $trab) { Send-PGEvento 'servidor' @{ Servidor = [string]$t.S.Servidor; Estado = $(if ($t.Listo) { 'BACK' } elseif ($t.Mal) { 'NOT BACK' } else { 'REBOOTING' }); Pct = $null; Mensaje = $(if ($t.Listo) { 'Back' } elseif ($t.Mal) { $t.Mal } else { $t.Fase.Substring(0, 1).ToUpper() + $t.Fase.Substring(1) }); Inicio = $ini } } }
+            else { try { while ([Console]::KeyAvailable) { if ([Console]::ReadKey($true).Key -eq 'Q') { $soltar = $true } } } catch { } }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    finally { Write-PGAvance -Fin; foreach ($t in $trab) { if ($t.PS) { try { [void]$t.PS.BeginStop($null, $null) } catch { } } } }
+    foreach ($t in $trab) {
+        if ($t.Listo) { continue }
+        if (-not $t.Mal) { $t.Mal = "you stopped waiting ($($t.Fase))" }
+        Write-PGLog "$($t.S.Servidor): $($t.Mal)" 'WARN'
+        [pscustomobject]@{ Servidor = $t.S.Servidor; Motivo = $t.Mal }
+    }
+}
+
+# Reboots the list of Get-PGOrdenReinicio, in order (this machine is not included: Start-PatchGuard sends it at the end).
+# Continuar: called with the servers that did not come back, if there are more to reboot; $false stops everything there.
+function Invoke-PGReinicioAhora {
+    param($Orden, $Config, [scriptblock]$Continuar, [scriptblock]$PreguntarDirecto)
+    $lim = 45; if ($Config.Instalacion.PSObject.Properties['EsperaRegresoMin'] -and [double]$Config.Instalacion.EsperaRegresoMin -gt 0) { $lim = [double]$Config.Instalacion.EsperaRegresoMin }
+    $tandas = @(); $todos = @($Orden | Where-Object { $_.Grupo -eq 'ALL' })
+    if ($todos.Count) { $tandas += , $todos }
+    foreach ($x in @($Orden | Where-Object { $_.Grupo -in 'ONE', 'HOST' })) { $tandas += , @($x) }
+    $hayYo = @($Orden | Where-Object { $_.Grupo -eq 'SELF' }).Count
+    $mal = @(); $bien = @(); $parado = $false
+    for ($i = 0; $i -lt $tandas.Count; $i++) {
+        $t = @($tandas[$i])
+        Write-PGLog "[$($i + 1)/$($tandas.Count)] Rebooting now: $(@($t | ForEach-Object { $_.Servidor }) -join ', ')"
+        $malos = @(); $enviados = @()
+        foreach ($s in $t) { if (Send-PGReinicio $s $PreguntarDirecto) { $enviados += $s } else { $malos += [pscustomobject]@{ Servidor = $s.Servidor; Motivo = 'the reboot could not be ordered' } } }
+        if ($enviados.Count) { $malos += @(Wait-PGRegreso $enviados $lim) }
+        $bien += @($t | Where-Object { @($malos | ForEach-Object { $_.Servidor }) -notcontains $_.Servidor } | ForEach-Object { $_.Servidor })
+        $mal += $malos
+        if ($malos.Count -and ($i -lt $tandas.Count - 1 -or $hayYo) -and -not (& $Continuar $malos)) { $parado = $true; break }
+    }
+    [pscustomobject]@{ Bien = $bien; Mal = $mal; Parado = $parado }
 }
 
 #endregion
@@ -567,11 +900,31 @@ function Get-PGRutaRemota {
     param([string]$DNS, [string]$Job)
     if (-not (Test-PGDNSValido $DNS)) { throw "Invalid DNS name: '$DNS'" }
     $base = "\\$DNS\C`$\ProgramData\PatchGuard"
+    if ($global:PGDemo) { $base = Join-Path (Join-Path $global:PGDemo $DNS) 'PatchGuard' }
     if ($Job) {
         if (-not (Test-PGJobValido $Job)) { throw "Invalid job name: '$Job'" }
-        "$base\$Job"
+        Join-Path $base $Job
     }
     else { $base }
+}
+
+# Who owns a file or folder of the server: only SYSTEM, Administrators, TrustedInstaller or a domain/enterprise admin group are trusted.
+# Any user can create folders in C:\ProgramData, so what was already there is not trusted just because it is there.
+function Test-PGPropietario {
+    param([string]$Ruta)
+    $sid = (Get-Acl -LiteralPath $Ruta -ErrorAction Stop).GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($sid -in 'S-1-5-18', 'S-1-5-32-544' -or $sid -like 'S-1-5-80-*' -or $sid -match '^S-1-5-21-.*-(500|512|519)$') { return $true }
+    # The account that runs PatchGuard is also trusted (it is an administrator of the server).
+    $sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+}
+
+# Empties a folder of packages of whatever was not put there by an administrator.
+function Clear-PGAjenos {
+    param([string]$Ruta, [string]$Servidor)
+    foreach ($x in @(Get-ChildItem -LiteralPath $Ruta -Force -ErrorAction SilentlyContinue)) {
+        $ok = $false; try { $ok = (-not ($x.Attributes -band [IO.FileAttributes]::ReparsePoint)) -and (Test-PGPropietario $x.FullName) } catch { }
+        if (-not $ok) { Write-PGLog "${Servidor}: $($x.Name) was not created by an administrator; deleted and copied again" 'WARN'; Remove-Item -LiteralPath $x.FullName -Recurse -Force -ErrorAction Stop }
+    }
 }
 
 # SYSTEM and Administrators only: what is here runs as SYSTEM.
@@ -579,6 +932,7 @@ function Protect-PGCarpeta {
     param([string]$Ruta)
     if (Test-Path -LiteralPath $Ruta) {
         if ((Get-Item -LiteralPath $Ruta -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Ruta is a link (reparse point). Check it before continuing." }
+        if (-not (Test-PGPropietario $Ruta)) { throw "$Ruta was created by a user who is not an administrator. Check what it contains and delete it before continuing." }
     }
     else { New-Item $Ruta -ItemType Directory -Force -ErrorAction Stop | Out-Null }
     $admins = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
@@ -594,6 +948,8 @@ function Protect-PGCarpeta {
 
 function Invoke-PGSchtasks {
     param([string[]]$Argumentos)
+    # Demo (Start-PatchGuard.ps1 -Demo): invented servers, no order ever leaves this machine.
+    if ($global:PGDemo) { return (Invoke-PGDemoTarea $Argumentos) }
     $ErrorActionPreference = 'Continue'
     $salida = & schtasks.exe @Argumentos 2>&1
     [pscustomobject]@{ Codigo = $LASTEXITCODE; Salida = ($salida | Out-String).Trim() }
@@ -609,6 +965,120 @@ function Get-PGEstadoRemoto {
         finally { $fs.Dispose() }
     }
     catch { $null }
+}
+
+# Job of PatchGuard that is running on the server right now (whatever plan or PatchGuard machine launched it); $null if there is none.
+function Get-PGTrabajoActivo {
+    param([string]$DNS, $UltimoArranque = $null)
+    try { $dirs = @(Get-ChildItem -LiteralPath (Get-PGRutaRemota $DNS) -Directory -ErrorAction Stop | Where-Object { Test-PGJobValido $_.Name }) } catch { return $null }
+    foreach ($d in ($dirs | Sort-Object Name -Descending)) {
+        $e = Get-PGEstadoRemoto $DNS $d.Name
+        if (-not $e -or $e.Estado -ne 'IN PROGRESS') { continue }
+        # Without news for 6 hours, or rebooted since then: it was cut, it is not running. The lock on the server is the final protection.
+        $act = [datetime]::MinValue; try { $act = [datetime]$e.Actualizado } catch { }
+        if (((Get-Date) - $act).TotalHours -gt 6 -or ($UltimoArranque -and $UltimoArranque -gt $act)) { continue }
+        return [pscustomobject]@{ Job = $d.Name; Mensaje = [string]$e.Mensaje }
+    }
+    $null
+}
+
+# Free GB of the drive behind a UNC path; $null if it cannot be read.
+function Get-PGLibreGB {
+    param([string]$Unc)
+    try {
+        if (-not ('PatchGuard.Disco' -as [type])) {
+            Add-Type -Namespace PatchGuard -Name Disco -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool GetDiskFreeSpaceEx(string d, out ulong libre, out ulong total, out ulong libreTotal);' -ErrorAction Stop
+        }
+        $a = [uint64]0; $b = [uint64]0; $c = [uint64]0
+        if ([PatchGuard.Disco]::GetDiskFreeSpaceEx(($Unc.TrimEnd('\') + '\'), [ref]$a, [ref]$b, [ref]$c)) { return [math]::Round($a / 1GB, 1) }
+    }
+    catch { }
+    $null
+}
+
+# SHA256 of a local package; it is calculated once per session and file.
+$script:PGHashes = @{}
+function Get-PGHashPaquete {
+    param([string]$Archivo)
+    $i = Get-Item -LiteralPath $Archivo
+    $k = "$($i.FullName)|$($i.Length)|$($i.LastWriteTimeUtc.Ticks)"
+    if (-not $script:PGHashes.ContainsKey($k)) {
+        $sha = [Security.Cryptography.SHA256]::Create(); $fs = $null
+        try {
+            $fs = [IO.File]::OpenRead($i.FullName)
+            $buf = New-Object byte[] (4MB); $hecho = 0L; $ini = Get-Date; $ult = $ini
+            while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
+                [void]$sha.TransformBlock($buf, 0, $n, $null, 0); $hecho += $n
+                if (((Get-Date) - $ult).TotalSeconds -ge 1) { $ult = Get-Date; Write-PGAvance ('   Fingerprint (SHA256) of {0} {1}  {2}' -f $i.Name, (Get-PGBarraDescarga (100 * $hecho / $i.Length)), (Format-PGReloj ((Get-Date) - $ini))) }
+            }
+            [void]$sha.TransformFinalBlock($buf, 0, 0)
+            $script:PGHashes[$k] = ([BitConverter]::ToString($sha.Hash) -replace '-', '')
+            # Only to show it in the window: the one that is compared on the server is always the calculated one.
+            try { Set-Content -LiteralPath "$($i.FullName).sha256" -Value "$($script:PGHashes[$k])  $($i.Name)" -Encoding ASCII -ErrorAction Stop } catch { }
+        }
+        finally { if ($fs) { $fs.Dispose() }; $sha.Dispose(); Write-PGAvance -Fin }
+    }
+    $script:PGHashes[$k]
+}
+
+# Name of the restore point of a plan (the same on every job of that plan, so the one taken before the first patch is kept).
+function Get-PGPunto { param([string]$Plan) $n = ([IO.Path]::GetFileNameWithoutExtension((Split-Path $Plan -Leaf)) -replace '[^A-Za-z0-9._-]', '_'); $n.Substring(0, [math]::Min(150, $n.Length)) }
+
+# Creates the job folder, writes trabajo.json, creates and launches the SYSTEM task and waits until it really starts.
+# -Copiar: block that copies the packages and returns their hashes. Returns Estado ('' = started) and Detalle.
+function New-PGJobRemoto {
+    param([string]$Servidor, [string]$DNS, [string]$Job, [hashtable]$Contenido, $Config, [scriptblock]$Copiar)
+    try {
+        Protect-PGCarpeta (Get-PGRutaRemota $DNS)
+        $dir = Get-PGRutaRemota $DNS $Job
+        Protect-PGCarpeta $dir
+        foreach ($x in 'Install-Local.ps1', 'Health-Local.ps1') { Copy-Item (Join-Path $script:Raiz $x) $dir -ErrorAction Stop }
+        if ($Copiar) { $Contenido.Hashes = @(& $Copiar) }
+        $Contenido | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $dir 'trabajo.json') -Encoding UTF8
+
+        $tn = "PatchGuard_$Job"
+        $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\PatchGuard\$Job\Install-Local.ps1"
+        # /ST 00:00 has already passed: the task does not fire by itself, only with /Run.
+        $c = Invoke-PGSchtasks '/Create', '/S', $DNS, '/TN', $tn, '/TR', $tr, '/SC', 'ONCE', '/ST', '00:00', '/RU', 'SYSTEM', '/RL', 'HIGHEST', '/F'
+        if ($c.Codigo -ne 0) { throw "schtasks /Create: $($c.Salida)" }
+        $c = Invoke-PGSchtasks '/Run', '/S', $DNS, '/TN', $tn
+        if ($c.Codigo -ne 0) { throw "schtasks /Run: $($c.Salida)" }
+    }
+    catch {
+        Remove-PGTrabajoRemoto $DNS $Job
+        return [pscustomobject]@{ Estado = 'FAILED'; Detalle = $_.Exception.Message }
+    }
+
+    # schtasks can say SUCCESS without running: it only counts if the script wrote estado.json.
+    $limite = (Get-Date).AddSeconds([int]$Config.Instalacion.TimeoutArranqueSeg)
+    $t0 = Get-Date
+    do {
+        if (Get-PGEstadoRemoto $DNS $Job) { Write-PGAvance -Fin; return [pscustomobject]@{ Estado = ''; Detalle = '' } }
+        Write-PGAvance ('   {0}: waiting for the task to start on the server  {1}' -f $Servidor, (Format-PGReloj ((Get-Date) - $t0)))
+        Start-Sleep -Seconds 2
+    } while ((Get-Date) -lt $limite)
+    Write-PGAvance -Fin
+    $q = Invoke-PGSchtasks '/Query', '/S', $DNS, '/TN', "PatchGuard_$Job", '/V', '/FO', 'LIST'
+    Write-PGLog $q.Salida 'WARN'
+    Remove-PGTrabajoRemoto $DNS $Job
+    [pscustomobject]@{ Estado = 'DID NOT START'; Detalle = 'The task did not write estado.json; it was deleted' }
+}
+
+# Waits for a short job (search, services) showing a clock. Returns its last state, or $null.
+function Wait-PGJobCorto {
+    param([string]$Servidor, [string]$DNS, [string]$Job, [double]$Minutos)
+    $fin = (Get-Date).AddMinutes($Minutos); $t1 = Get-Date; $tick = 0; $e = $null
+    do {
+        $e = Get-PGEstadoRemoto $DNS $Job
+        if ($e -and $e.Estado -ne 'IN PROGRESS') { break }
+        $tick++
+        $msg = if ($e) { [string]$e.Mensaje } else { 'waiting for the server to answer' }
+        $bar = if ($e -and $e.Progreso -is [ValueType]) { (Get-PGBarra $e.Progreso) + ' ' } else { '' }
+        Write-PGAvance ('   {0} [{1}] {2}  {3}{4}' -f $Servidor, '|/-\'[$tick % 4], (Format-PGReloj ((Get-Date) - $t1)), $bar, $msg)
+        Start-Sleep -Seconds 2
+    } while ((Get-Date) -lt $fin)
+    Write-PGAvance -Fin
+    $e
 }
 
 function Remove-PGTrabajoRemoto {
@@ -670,8 +1140,12 @@ function Start-PGTrabajo {
     $previo = $null
     if (-not $Buscar) {
         $previo = Get-PGRegistro $nombrePlan $f.Servidor
-        if ($previo -and $previo.Estado -in 'LAUNCHED', 'NO RESULT', 'REBOOT', 'PRE-REBOOT', 'REBOOT PENDING', 'INSTALLED', 'VERIFIED') {
+        if ($previo -and $previo.Estado -in 'LAUNCHED', 'NO RESULT', 'REBOOT', 'PRE-REBOOT', 'REBOOT PENDING', 'INSTALLED', 'VERIFIED', 'SERVICES DOWN', 'SERVICES UNKNOWN', 'ROLLBACK DONE') {
             Write-PGLog "$($f.Servidor): skipped, already in $($previo.Estado)"; return
+        }
+        $ult = Get-PGUltimoRegistro $f.Servidor
+        if ($ult -and $ult.Plan -ne $nombrePlan -and $ult.Estado -in 'LAUNCHED', 'NO RESULT', 'REBOOT', 'PRE-REBOOT', 'REBOOT PENDING', 'FAILED REBOOT', 'ROLLBACK DONE') {
+            Write-PGLog "$($f.Servidor): skipped, an earlier plan ($($ult.Plan)) left it in $($ult.Estado). Verify it first (option 7)" 'WARN'; return
         }
     }
 
@@ -686,9 +1160,36 @@ function Start-PGTrabajo {
         $rol = Get-PGRolManual $eq
         if ($rol -and $f.Anillo -ne 'MANUAL') { Write-PGLog "$($f.Servidor): skipped, it is $rol and goes in MANUAL" 'WARN'; return }
         if ($eq.ReinicioPendiente) { Write-PGLog "$($f.Servidor): skipped, it has a pending reboot. Reboot before installing another patch" 'WARN'; return }
+        $act = Get-PGTrabajoActivo $f.DNS $eq.UltimoArranque
+        if ($act) { Write-PGLog "$($f.Servidor): skipped, something is already being installed on it ($($act.Mensaje))" 'WARN'; return }
     }
 
+    # Local packages do not work for Windows Server 2025 (checkpoint cumulatives, .wim/.psf): it uses its own source.
+    if ($origen -eq 'Packages' -and [string]$f.Build -eq '26100') {
+        $origen = if ($Config.Instalacion.Origen -eq 'MicrosoftUpdate') { 'MicrosoftUpdate' } else { 'Server' }
+        Write-PGLog "$($f.Servidor): Windows Server 2025 is not installed from local packages; it uses its own source ($origen)" 'WARN'
+    }
+
+    # What is already at its target is neither copied nor installed.
+    if (-not $Buscar) {
+        $filasPlan = $Filas
+        $Filas = @($Filas | Where-Object { @(Get-PGNoAlcanzado $eq "$($_.Componente)=$($_.Objetivo)").Count })
+        if (-not $Filas.Count) {
+            if ($Simular) { Write-PGLog "SIMULATION $($f.Servidor): nothing to install, everything is already at its target"; return }
+            $reg = [pscustomobject]@{ Plan = $nombrePlan; Servidor = $f.Servidor; DNS = $f.DNS; Anillo = $f.Anillo; Job = ('{0}_{1:yyyyMMddHHmmss}' -f $f.Servidor, (Get-Date))
+                Inicio = (Get-Date -Format s); Objetivos = (@($filasPlan | ForEach-Object { "$($_.Componente)=$($_.Objetivo)" }) -join ';'); Origen = $origen; Estado = ''; Detalle = '' }
+            Set-PGEstado $reg 'VERIFIED' "Build $($eq.Build).$($eq.UBR). It was already at the target: nothing was installed"
+            return
+        }
+    }
     $pasos = @(Get-PGPasos $Filas)
+    if (-not $Buscar) {
+        $saltar = @($pasos | Where-Object { $_.SiUBRMenorQue -and [int]$eq.UBR -ge [int]$_.SiUBRMenorQue })
+        if ($saltar.Count) {
+            Write-PGLog "$($f.Servidor): $(@($saltar | ForEach-Object { $_.Etiqueta }) -join ', ') not needed (build $($eq.Build).$($eq.UBR) already covers it); not copied"
+            $pasos = @($pasos | Where-Object { $saltar -notcontains $_ })
+        }
+    }
     $copias = @()
     # SQL updates always go from a local package (the SQL CU/GDR is an .exe that Windows Update does not offer), whatever the source is.
     $haySQL = @($pasos | Where-Object { $_.Familia -eq 'SQL' }).Count -gt 0
@@ -731,76 +1232,46 @@ function Start-PGTrabajo {
     }
     # The search is not stored in the installation state: it is only displayed.
     $guardar = { param($estado, $detalle) if ($Buscar) { Write-PGLog "$($f.Servidor): $estado $detalle" } else { Set-PGEstado $reg $estado $detalle } }
-    try {
-        Protect-PGCarpeta (Get-PGRutaRemota $f.DNS)
-        $dir = Get-PGRutaRemota $f.DNS $job
-        Protect-PGCarpeta $dir
-        Copy-Item (Join-Path $script:Raiz 'Install-Local.ps1') $dir -ErrorAction Stop
-        if (@($pasos | Where-Object { $_.Origenes -or $_.Origen }).Count) {
-            # Fixed package folder per server (not inside the job): a package that is already complete is not copied again,
-            # and a half-copied one (interrupted copy, closed window) continues from where it stopped. Install-Local.ps1 looks here too.
+    $archivos = @($pasos | ForEach-Object { if ($_.Origenes) { $_.Origenes } else { $_.Origen } } | Where-Object { $_ } | Select-Object -Unique)
+    $copiar = $null
+    if ($archivos.Count) {
+        # Fixed package folder per server (not inside the job): a package that is already complete is not copied again,
+        # and a half-copied one (interrupted copy, closed window) continues from where it stopped. Install-Local.ps1 looks here too
+        # and checks the SHA256 of each package before running it.
+        $copiar = {
             $dp = Join-Path (Get-PGRutaRemota $f.DNS) '_packages'
             Protect-PGCarpeta $dp
-            foreach ($a in @($pasos | ForEach-Object { if ($_.Origenes) { $_.Origenes } else { $_.Origen } } | Select-Object -Unique)) {
-                $destino = Join-Path $dp (Split-Path $a -Leaf)
-                $c = Copy-PGConAvance -Origen $a -Destino $destino -Etiqueta $f.Servidor -Reusar
-                if ($c.Omitido) { Write-PGLog ("{0}: {1} is already on the server ({2:N0} MB), copy skipped" -f $f.Servidor, (Split-Path $a -Leaf), $c.MB) }
-                elseif ($c.DesdeMB -gt 0) { Write-PGLog ("{0}: copied {1} ({2:N0} MB in {3} s, resumed from {4:N0} MB)" -f $f.Servidor, (Split-Path $a -Leaf), $c.MB, $c.Seg, $c.DesdeMB) }
-                else { Write-PGLog ("{0}: copied {1} ({2:N0} MB in {3} s)" -f $f.Servidor, (Split-Path $a -Leaf), $c.MB, $c.Seg) }
+            Clear-PGAjenos $dp $f.Servidor
+            $falta = 0L
+            foreach ($a in $archivos) {
+                $io = Get-Item -LiteralPath $a; $falta += $io.Length
+                foreach ($x in @((Join-Path $dp $io.Name), (Join-Path $dp ($io.Name + '.part')))) { if (Test-Path -LiteralPath $x) { $falta -= [math]::Min($io.Length, (Get-Item -LiteralPath $x).Length); break } }
+            }
+            $libre = Get-PGLibreGB (Get-PGRutaRemota $f.DNS)
+            $min = [double]$Config.Instalacion.EspacioMinimoGB + [math]::Round($falta / 1GB, 1)
+            if ($null -ne $libre -and $libre -lt $min) { throw "Not enough space on the server: $libre GB free and $min GB needed ($([math]::Round($falta / 1GB, 1)) GB of packages + the minimum of EspacioMinimoGB). Nothing was copied" }
+            foreach ($a in $archivos) {
+                $n = Split-Path $a -Leaf
+                $h = Get-PGHashPaquete $a
+                $c = Copy-PGConAvance -Origen $a -Destino (Join-Path $dp $n) -Etiqueta $f.Servidor -Reusar
+                if ($c.Omitido) { Write-PGLog ("{0}: {1} is already on the server ({2:N0} MB), copy skipped" -f $f.Servidor, $n, $c.MB) }
+                elseif ($c.DesdeMB -gt 0) { Write-PGLog ("{0}: copied {1} ({2:N0} MB in {3} s, resumed from {4:N0} MB)" -f $f.Servidor, $n, $c.MB, $c.Seg, $c.DesdeMB) }
+                else { Write-PGLog ("{0}: copied {1} ({2:N0} MB in {3} s)" -f $f.Servidor, $n, $c.MB, $c.Seg) }
+                @{ Archivo = $n; SHA256 = $h }
             }
         }
-        @{ Modo = $(if ($Buscar) { 'Search' } else { 'Install' }); Origen = $origen
-            EspacioMinimoGB = [int]$Config.Instalacion.EspacioMinimoGB
-            Pasos = @($pasos | Select-Object KBs, Etiqueta, SiUBRMenorQue, ReiniciarAntesDeSeguir, Familia, UBRObjetivo, Paquete, Alternativas, Instancias, SQLObjetivo)
-        } | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $dir 'trabajo.json') -Encoding UTF8
-
-        $tn = "PatchGuard_$job"
-        $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\PatchGuard\$job\Install-Local.ps1"
-        # /ST 00:00 has already passed: the task does not fire by itself, only with /Run.
-        $c = Invoke-PGSchtasks '/Create', '/S', $f.DNS, '/TN', $tn, '/TR', $tr, '/SC', 'ONCE', '/ST', '00:00', '/RU', 'SYSTEM', '/RL', 'HIGHEST', '/F'
-        if ($c.Codigo -ne 0) { throw "schtasks /Create: $($c.Salida)" }
-        $c = Invoke-PGSchtasks '/Run', '/S', $f.DNS, '/TN', $tn
-        if ($c.Codigo -ne 0) { throw "schtasks /Run: $($c.Salida)" }
     }
-    catch {
-        Remove-PGTrabajoRemoto $f.DNS $job
-        & $guardar 'FAILED' $_.Exception.Message
-        return
-    }
-
-    # schtasks can say SUCCESS without running: it only counts if the script wrote estado.json.
-    $limite = (Get-Date).AddSeconds([int]$Config.Instalacion.TimeoutArranqueSeg)
-    $arranco = $false
-    $t0 = Get-Date
-    do {
-        if (Get-PGEstadoRemoto $f.DNS $job) { $arranco = $true; break }
-        Write-PGAvance ('   {0}: waiting for the task to start on the server  {1}' -f $f.Servidor, (Format-PGReloj ((Get-Date) - $t0)))
-        Start-Sleep -Seconds 2
-    } while ((Get-Date) -lt $limite)
-    Write-PGAvance -Fin
-
-    if (-not $arranco) {
-        $q = Invoke-PGSchtasks '/Query', '/S', $f.DNS, '/TN', "PatchGuard_$job", '/V', '/FO', 'LIST'
-        Write-PGLog $q.Salida 'WARN'
-        Remove-PGTrabajoRemoto $f.DNS $job
-        & $guardar 'DID NOT START' 'The task did not write estado.json; it was deleted'
-        return
-    }
+    $contenido = @{ Modo = $(if ($Buscar) { 'Search' } else { 'Install' }); Origen = $origen; Punto = (Get-PGPunto $nombrePlan)
+        EspacioMinimoGB = [int]$Config.Instalacion.EspacioMinimoGB
+        Validacion = (Get-PGValidacionJob $f.Servidor $Config)
+        Pasos = @($pasos | Select-Object KBs, Etiqueta, SiUBRMenorQue, ReiniciarAntesDeSeguir, Familia, UBRObjetivo, Paquete, Alternativas, Instancias, SQLObjetivo) }
+    $j = New-PGJobRemoto -Servidor $f.Servidor -DNS $f.DNS -Job $job -Contenido $contenido -Config $Config -Copiar $copiar
+    if ($j.Estado) { & $guardar $j.Estado $j.Detalle; return }
     & $guardar 'LAUNCHED' 'The task started'
 
     if ($Buscar) {
-        $fin = (Get-Date).AddMinutes(10)
-        $t1 = Get-Date; $tick = 0
-        do {
-            $e = Get-PGEstadoRemoto $f.DNS $job
-            if ($e -and $e.Estado -ne 'IN PROGRESS') { break }
-            $tick++
-            $msg = if ($e) { [string]$e.Mensaje } else { 'waiting for the server to answer' }
-            $bar = if ($e -and $e.Progreso -is [ValueType]) { (Get-PGBarra $e.Progreso) + ' ' } else { '' }
-            Write-PGAvance ('   {0} [{1}] {2}  {3}{4}' -f $f.Servidor, '|/-\'[$tick % 4], (Format-PGReloj ((Get-Date) - $t1)), $bar, $msg)
-            Start-Sleep -Seconds 2
-        } while ((Get-Date) -lt $fin)
-        Write-PGAvance -Fin
+        $e = Wait-PGJobCorto $f.Servidor $f.DNS $job 10
+        Send-PGEvento 'oferta' @{ Servidor = [string]$f.Servidor; Codigos = @($(if ($e) { $e.Codigos }) | Where-Object { $_ } | ForEach-Object { [string]$_ }); Estado = $(if ($e) { [string]$e.Estado } else { 'NO ANSWER' }); Mensaje = $(if ($e) { [string]$e.Mensaje } else { '' }) }
         foreach ($cod in @($e.Codigos)) { Write-PGLog "$($f.Servidor): $cod" $(if ($cod -match 'NOT OFFERED') { 'WARN' } else { 'INFO' }) }
         if (-not $e -or $e.Estado -ne 'OK') { Write-PGLog "$($f.Servidor): search $(if ($e) { $e.Estado + ' ' + $e.Mensaje } else { 'no answer' })" 'WARN' }
         Save-PGLogRemoto $f.Servidor $f.DNS $job
@@ -918,17 +1389,18 @@ function Update-PGPanel {
 }
 
 function Wait-PGTrabajos {
-    param($Registros, $Config)
+    param($Registros, $Config, [string]$Que = 'Installing. Live progress (download and installation can take several minutes):')
     $pend = @($Registros)
     $todos = @($Registros)
     $limite = (Get-Date).AddMinutes([int]$Config.Instalacion.TimeoutInstalacionMin)
     Write-Host ''
-    Write-Host ' Installing. Live progress (download and installation can take several minutes):' -ForegroundColor Cyan
+    Write-Host " $Que" -ForegroundColor Cyan
     $panel = New-PGPanel $todos
     $final = @{}
     $ultimo = @{}
     $inicio = Get-Date
-    while ($pend.Count -and (Get-Date) -lt $limite) {
+    $soltar = $false
+    while ($pend.Count -and (Get-Date) -lt $limite -and -not $soltar) {
         $siguen = @()
         foreach ($reg in $pend) {
             $e = Get-PGEstadoRemoto $reg.DNS $reg.Job
@@ -936,10 +1408,20 @@ function Wait-PGTrabajos {
             if (-not $e -or $e.Estado -eq 'IN PROGRESS') { $siguen += $reg; continue }
             $final[$reg.Job] = $e
         }
-        $lineas = @(foreach ($reg in $todos) { Format-PGLineaPanel $reg.Servidor $ultimo[$reg.Job] $inicio $panel.Tick })
-        Update-PGPanel $panel $lineas
+        if ($global:PGSink) {
+            foreach ($reg in $todos) {
+                $e = $ultimo[$reg.Job]
+                Send-PGEvento 'servidor' @{ Servidor = [string]$reg.Servidor; DNS = [string]$reg.DNS; Job = [string]$reg.Job; Inicio = $inicio
+                    Estado = $(if ($e) { [string]$e.Estado } else { 'IN PROGRESS' }); Pct = $(if ($e -and $e.Progreso -is [ValueType]) { [int]$e.Progreso }); Mensaje = $(if ($e) { [string]$e.Mensaje } else { 'Waiting for the server to answer' }) }
+            }
+            $soltar = Test-PGParar
+        }
+        else {
+            $lineas = @(foreach ($reg in $todos) { Format-PGLineaPanel $reg.Servidor $ultimo[$reg.Job] $inicio $panel.Tick })
+            Update-PGPanel $panel $lineas
+        }
         $pend = $siguen
-        if ($pend.Count) { Start-Sleep -Seconds 2 }
+        if ($pend.Count -and -not $soltar) { Start-Sleep -Seconds 2 }
     }
     # Records are saved at the end so the panel is not messed up.
     foreach ($reg in $todos) {
@@ -949,12 +1431,13 @@ function Wait-PGTrabajos {
             $det = if (-not $cod -or "$($e.Mensaje)".Contains($cod)) { "$($e.Mensaje)" } else { "$($e.Mensaje) [$cod]" }
             Save-PGLogRemoto $reg.Servidor $reg.DNS $reg.Job
             switch ($e.Estado) {
-                'OK'       { Set-PGEstado $reg 'INSTALLED' $det }
+                'OK'       { Set-PGEstado $reg $(if ($reg.Origen -eq 'Rollback') { 'ROLLBACK DONE' } else { 'INSTALLED' }) $det }
                 'REBOOT'   { Set-PGEstado $reg 'REBOOT' $det }
+                'FAILED'   { Set-PGEstado $reg $(if ($e.Reinicio) { 'FAILED REBOOT' } else { 'FAILED' }) $det }
                 default    { Set-PGEstado $reg $e.Estado $det }
             }
         }
-        else { Set-PGEstado $reg 'NO RESULT' 'It may still be installing. Use Verify later' }
+        else { Set-PGEstado $reg 'NO RESULT' $(if ($soltar) { 'You stopped waiting: the installation goes on in the server. Use Verify later' } else { 'It may still be installing. Use Verify later' }) }
     }
     # The panel can cut long messages: here the complete message of each server that did not finish well.
     $malos = @($todos | Where-Object { $final.ContainsKey($_.Job) -and $final[$_.Job].Estado -notin 'OK', 'REBOOT', 'PRE-REBOOT' })
@@ -969,6 +1452,16 @@ function Wait-PGTrabajos {
             if ($cod -and -not "$($e.Mensaje)".Contains($cod)) { Write-Host ('      {0}' -f $cod) -ForegroundColor Gray }
         }
     }
+}
+
+# Another node of the same cluster with something half done (being installed, waiting for a reboot or not verified).
+function Get-PGNodoAbierto {
+    param([string]$Plan, [string]$Cluster, [string]$Servidor)
+    foreach ($s in @(Import-PGCsv $Plan | Where-Object { $_.Servidor -ne $Servidor -and (($_.Rol -split ',\s*') -contains 'Cluster') -and $(if ($_.Cluster) { $_.Cluster } else { '(unnamed)' }) -eq $Cluster } | Select-Object -ExpandProperty Servidor -Unique)) {
+        $u = Get-PGUltimoRegistro $s
+        if ($u -and ($u.Estado -in $script:EstadosAbiertos -or $u.Estado -in 'READY TO CONTINUE', 'INTERRUPTED')) { return $s }
+    }
+    $null
 }
 
 function Install-PGPlan {
@@ -988,15 +1481,37 @@ function Install-PGPlan {
         if ($bloqueo.Count -and -not $Simular) { throw "Previous rings still need to be verified: $($bloqueo -join ', ')" }
     }
 
-    $lanzados = @()
-    $grupos = @($filas | Group-Object Servidor); $ig = 0
-    foreach ($g in $grupos) {
-        $ig++
-        if ($grupos.Count -gt 1 -or -not $Simular) { Write-PGLog "[$ig/$($grupos.Count)] Preparing $($g.Name) (live check and copy)..." }
-        try { $lanzados += @(Start-PGTrabajo -Filas $g.Group -Plan $Plan -Config $Config -Simular:$Simular -Origen $Origen) }
+    $grupos = @($filas | Group-Object Servidor); $script:PGIg = 0
+    $lanzar = {
+        param($g)
+        $script:PGIg++
+        if (Test-PGParar) { Write-PGLog "$($g.Name): not started, you pressed Stop" 'WARN'; return }
+        if ($grupos.Count -gt 1 -or -not $Simular) { Write-PGLog "[$script:PGIg/$($grupos.Count)] Preparing $($g.Name) (live check and copy)..." }
+        try { @(Start-PGTrabajo -Filas $g.Group -Plan $Plan -Config $Config -Simular:$Simular -Origen $Origen) }
         catch { Write-PGLog "$($g.Name): $($_.Exception.Message)" 'ERROR' }
     }
+    # Domain controllers, Exchange and cluster nodes are redundant among themselves: never two at the same time.
+    $uno = @($grupos | Where-Object { @(([string]$_.Group[0].Rol) -split ',\s*' | Where-Object { $_ -in 'DC', 'Exchange', 'Cluster' }).Count })
+    $lanzados = @(foreach ($g in @($grupos | Where-Object { $uno -notcontains $_ })) { & $lanzar $g })
     if ($lanzados.Count) { Wait-PGTrabajos $lanzados $Config }
+
+    if ($uno.Count -gt 1) { Write-PGLog "One at a time (DC, Exchange or cluster nodes): $(@($uno | ForEach-Object { $_.Name }) -join ', ')" }
+    $clusters = @{}; $parar = ''
+    foreach ($g in $uno) {
+        if (-not $parar -and (Test-PGParar)) { $parar = 'you pressed Stop' }
+        if ($parar) { $script:PGIg++; Write-PGLog "$($g.Name): not started, $parar" 'WARN'; continue }
+        if ((([string]$g.Group[0].Rol) -split ',\s*') -contains 'Cluster') {
+            $cl = if ($g.Group[0].Cluster) { [string]$g.Group[0].Cluster } else { '(unnamed)' }
+            $otro = if ($clusters.ContainsKey($cl)) { $clusters[$cl] } else { Get-PGNodoAbierto $Plan $cl $g.Name }
+            if ($otro) { $script:PGIg++; Write-PGLog "$($g.Name): skipped, node $otro of the same cluster ($cl) must be rebooted and VERIFIED first" 'WARN'; continue }
+            $clusters[$cl] = $g.Name
+            if (-not $Simular) { Write-PGLog "$($g.Name): node of cluster $cl. PatchGuard does not move its roles: drain it before (Suspend-ClusterNode -Drain)" 'WARN' }
+        }
+        $l = @(& $lanzar $g)
+        if (-not $l.Count) { continue }
+        Wait-PGTrabajos $l $Config
+        if ($l[0].Estado -notin 'INSTALLED', 'REBOOT', 'PRE-REBOOT') { $parar = "$($g.Name) ended in $($l[0].Estado). Check it before patching the next one" }
+    }
     if (-not $Simular) { Show-PGAlertaReinicio $Plan }
 }
 
@@ -1018,6 +1533,8 @@ function Get-PGPaquetesNecesarios {
     foreach ($g in @($Filas) | Group-Object Servidor) {
         foreach ($p in @(Get-PGPasos $g.Group)) {
             if ($SoloSQL -and $p.Familia -ne 'SQL') { continue }
+            # Windows Server 2025 does not use local packages (it takes them from its own source).
+            if ($p.Familia -ne 'SQL' -and [string]$g.Group[0].Build -eq '26100') { continue }
             # SQL packages live in Packages\SQL\ (not per Windows build).
             $build = if ($p.Familia -eq 'SQL') { 'SQL' } else { [string]$g.Group[0].Build }
             $k = "$build|$($p.KBs -join ',')"
@@ -1133,12 +1650,14 @@ function Resume-PGPlan {
 
 # Asks each approved server whether it sees its KBs (approved in WSUS or available in Microsoft Update). Does not install.
 function Test-PGOferta {
-    param([string]$Plan, $Config)
-    $filas = @(Get-PGAprobados $Plan)
+    param([string]$Plan, $Config, [string[]]$Servidor)
+    # With a list of servers (the window) the MANUAL ones can also be asked; without it, the approved ones.
+    $filas = @(if ($Servidor) { Get-PGFilasInstalables -Plan $Plan -Servidor $Servidor } else { Get-PGAprobados $Plan })
     if (-not $filas.Count) { throw 'There are no rows with Approve = YES.' }
     $grupos = @($filas | Group-Object Servidor); $ig = 0
     foreach ($g in $grupos) {
         $ig++
+        if (Test-PGParar) { Write-PGLog 'Stopped: the rest was not asked' 'WARN'; break }
         Write-PGLog "[$ig/$($grupos.Count)] Checking the offer of $($g.Name)..."
         try { Start-PGTrabajo -Filas $g.Group -Plan $Plan -Config $Config -Buscar }
         catch { Write-PGLog "$($g.Name): $($_.Exception.Message)" 'ERROR' }
@@ -1162,36 +1681,144 @@ function Get-PGNoAlcanzado {
     }
 }
 
+# Compares the services of the server with those of the restore point. Returns Estado (OK, SERVICES DOWN or SERVICES UNKNOWN) and Detalle.
+function Test-PGServicios {
+    param([string]$Servidor, [string]$DNS, [string]$Plan, $Config)
+    $val = Get-PGValidacionConfig $Config
+    if (-not $val.Servicios -and -not $val.Salud) { return [pscustomobject]@{ Estado = 'OK'; Detalle = 'services not compared (turned off in Validacion)' } }
+    $punto = Get-PGPunto $Plan
+    try { $hay = Test-Path -LiteralPath (Join-Path (Join-Path (Get-PGRutaRemota $DNS) '_restore') "restore_$punto.json") } catch { $hay = $false }
+    if (-not $hay) { return [pscustomobject]@{ Estado = 'OK'; Detalle = 'services not compared: there is no restore point of this plan on the server' } }
+    $job = '{0}_{1:yyyyMMddHHmmss}' -f $Servidor, (Get-Date)
+    $j = New-PGJobRemoto -Servidor $Servidor -DNS $DNS -Job $job -Config $Config -Contenido @{ Modo = 'Check'; Origen = 'Server'; Punto = $punto; Pasos = @()
+        Validacion = (Get-PGValidacionJob $Servidor $Config) }
+    if ($j.Estado) { return [pscustomobject]@{ Estado = 'SERVICES UNKNOWN'; Detalle = "the services could not be compared: $($j.Estado) $($j.Detalle)" } }
+    $e = Wait-PGJobCorto $Servidor $DNS $job ($val.EsperaMin + 10)
+    # Before and after of each check, for the report.
+    try {
+        $f = Join-Path (Get-PGRutaRemota $DNS $job) 'salud.json'
+        if (Test-Path -LiteralPath $f) {
+            $dir = Join-Path (Join-Path $script:Raiz 'Data') 'health'; New-Item $dir -ItemType Directory -Force | Out-Null
+            Copy-Item -LiteralPath $f (Join-Path $dir "$Servidor.json") -Force
+        }
+    }
+    catch { Write-PGLog "${Servidor}: the before/after of the checks could not be saved: $($_.Exception.Message)" 'WARN' }
+    Save-PGLogRemoto $Servidor $DNS $job
+    Remove-PGTrabajoRemoto $DNS $job
+    if ($e -and $e.Estado -in 'OK', 'SERVICES DOWN') { return [pscustomobject]@{ Estado = $e.Estado; Detalle = [string]$e.Mensaje } }
+    [pscustomobject]@{ Estado = 'SERVICES UNKNOWN'; Detalle = "the services could not be compared: $(if ($e) { "$($e.Estado) $($e.Mensaje)" } else { 'the server did not answer' })" }
+}
+
+# Checks before installing: launches them on all the servers at once and returns what already fails (Servidor, Nombre, Valor).
+# It changes nothing on them. A server that cannot be checked is only reported: the installation does its own checks later.
+function Get-PGFallasPrevias {
+    param($Servidores, $Config)
+    if (-not (Get-PGValidacionConfig $Config).Salud) { return }
+    [void]@(Get-PGPruebasPropias '')
+    $jobs = @(); $lista = @($Servidores); $k = 0
+    foreach ($s in $lista) {
+        $k++
+        if (-not (Test-PGNombreServidor $s.Servidor) -or -not (Test-PGDNSValido $s.DNS)) { continue }
+        Write-PGLog "[$k/$($lista.Count)] $($s.Servidor): checking what works before installing..."
+        $job = '{0}_{1:yyyyMMddHHmmss}' -f $s.Servidor, (Get-Date)
+        $j = New-PGJobRemoto -Servidor $s.Servidor -DNS $s.DNS -Job $job -Config $Config -Contenido @{ Modo = 'Health'; Origen = 'Server'; Pasos = @(); Validacion = (Get-PGValidacionJob $s.Servidor $Config) }
+        if ($j.Estado) { Write-PGLog "$($s.Servidor): could not be checked before installing ($($j.Estado) $($j.Detalle))" 'WARN'; continue }
+        $jobs += [pscustomobject]@{ S = $s; Job = $job }
+    }
+    foreach ($x in $jobs) {
+        $e = Wait-PGJobCorto $x.S.Servidor $x.S.DNS $x.Job 10
+        try {
+            if (-not $e -or $e.Estado -ne 'OK') { Write-PGLog "$($x.S.Servidor): could not be checked before installing. $(if ($e) { $e.Mensaje } else { 'No answer' })" 'WARN'; continue }
+            $h = Get-Content -LiteralPath (Join-Path (Get-PGRutaRemota $x.S.DNS $x.Job) 'salud.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            $malas = @($h.Pruebas | Where-Object { $_ -and -not $_.Ok -and -not $_.Normal })
+            Send-PGEvento 'previa' @{ Servidor = [string]$x.S.Servidor; Total = @($h.Pruebas | Where-Object { $_ }).Count; Malas = @($malas | ForEach-Object { "$($_.Nombre): $($_.Valor)" }) }
+            Write-PGLog "$($x.S.Servidor): $(@($h.Pruebas).Count) checks, $(if ($malas.Count) { "$($malas.Count) already failing" } else { 'all correct' })" $(if ($malas.Count) { 'WARN' } else { 'INFO' })
+            foreach ($m in $malas) { [pscustomobject]@{ Servidor = $x.S.Servidor; Nombre = [string]$m.Nombre; Valor = [string]$m.Valor } }
+        }
+        catch { Write-PGLog "$($x.S.Servidor): could not be checked before installing. $($_.Exception.Message)" 'WARN' }
+        finally { Remove-PGTrabajoRemoto $x.S.DNS $x.Job }
+    }
+}
+
+# Why a scheduled reboot did not happen (last line of reboot.log on the server), if it left a reason.
+function Get-PGMotivoNoReinicio {
+    param([string]$DNS, $Desde)
+    try {
+        $l = Get-Content -LiteralPath (Join-Path (Join-Path (Get-PGRutaRemota $DNS) '_reboot') 'reboot.log') -Tail 1 -ErrorAction Stop
+        if ($l -match '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) NOT REBOOTED: (.+)$' -and [datetime]$Matches[1] -gt [datetime]$Desde) { return " The scheduled reboot of $($Matches[1]) was not done: $($Matches[2])." }
+    }
+    catch { }
+    ''
+}
+
+# Takes the rows of a rolled back server out of the approval, so that installing the ring again does not put the patch back.
+function Set-PGNoAprobado {
+    param([string]$NombrePlan, [string]$Servidor, [string]$Nota)
+    $ruta = Join-Path (Join-Path $script:Raiz 'Plans') $NombrePlan
+    if (-not (Test-Path -LiteralPath $ruta)) { return }
+    $filas = @(Import-PGCsv $ruta)
+    foreach ($f in $filas) {
+        if (-not $f.PSObject.Properties['Nota']) { $f | Add-Member -NotePropertyName Nota -NotePropertyValue '' }
+        if ($f.Servidor -eq $Servidor -and $f.Componente -notlike 'SQL *') { $f.Aprobar = 'NO'; $f.Nota = ("$Nota " + $f.Nota).Trim() }
+    }
+    $filas | Export-PGCsv $ruta
+}
+
 function Test-PGPlan {
-    param([string]$Plan, $Config)
-    $nombre = Split-Path $Plan -Leaf
-    $pendientes = @(Get-PGEstado | Where-Object { $_.Plan -eq $nombre -and $_.Estado -in 'LAUNCHED', 'NO RESULT', 'REBOOT', 'PRE-REBOOT', 'REBOOT PENDING', 'INSTALLED', 'NOT REACHED' })
+    param([string]$Plan, $Config, [switch]$Todos, [string[]]$Servidor)
+    $pendientes = @(Get-PGPorVerificar -Plan $Plan -Todos:$Todos | Where-Object { -not $Servidor -or $Servidor -contains $_.Servidor })
     if (-not $pendientes.Count) { Write-PGLog 'Nothing to verify in this plan'; return }
+    $actual = if ($Plan) { Split-Path $Plan -Leaf } else { '' }
 
     $ir = 0
     foreach ($reg in $pendientes) {
         $ir++
-        Write-PGLog "[$ir/$($pendientes.Count)] Verifying $($reg.Servidor)..."
+        if (Test-PGParar) { Write-PGLog 'Verification stopped: the rest stays pending' 'WARN'; break }
+        Write-PGLog "[$ir/$($pendientes.Count)] Verifying $($reg.Servidor)...$(if ($reg.Plan -ne $actual) { " (from an earlier plan: $($reg.Plan))" })"
         try {
             $remoto = Get-PGEstadoRemoto $reg.DNS $reg.Job
+            # If nobody waited for the installation, its log has not been brought yet and would be lost with the job.
+            if ($remoto -and $remoto.Estado -ne 'IN PROGRESS' -and -not (Test-Path -LiteralPath (Join-Path $script:Raiz "Logs\Install_$($reg.Servidor)_$($reg.Job).log"))) { Save-PGLogRemoto $reg.Servidor $reg.DNS $reg.Job }
             $eq = Get-PGInventarioEquipo ([pscustomobject]@{ Nombre = $reg.Servidor; DNS = $reg.DNS; EsDC = $false })
             if (-not $eq.Build -or $eq.Error) { Write-PGLog "$($reg.Servidor): no access yet. $($eq.Error)" 'WARN'; continue }
-            if (-not $remoto) { Write-PGLog "$($reg.Servidor): could not read estado.json" 'WARN'; continue }
             $reinicio = $eq.UltimoArranque -and $eq.UltimoArranque -gt [datetime]$reg.Inicio
+            if ($reinicio) { Remove-PGReinicioPasado $reg.Servidor }
+            if (-not $remoto) {
+                # The job folder may have been deleted on the server: then the inventory decides. If it is there but cannot be read, it is tried later.
+                if (Test-Path -LiteralPath (Get-PGRutaRemota $reg.DNS $reg.Job)) { Write-PGLog "$($reg.Servidor): could not read estado.json" 'WARN'; continue }
+                Write-PGLog "$($reg.Servidor): the job folder no longer exists on the server; it is verified with the inventory. If Windows Update was paused, check its NoAutoUpdate policy" 'WARN'
+                $remoto = [pscustomobject]@{ Estado = 'REBOOT'; Mensaje = 'The job folder was deleted on the server'; Reinicio = $false }
+            }
 
             if ($remoto.Estado -eq 'IN PROGRESS') {
                 if ($reinicio) { Set-PGEstado $reg 'INTERRUPTED' "It rebooted in the middle of the installation ($($remoto.Mensaje))"; Restore-PGWindowsUpdate $reg.DNS }
                 else { Write-PGLog "$($reg.Servidor): still installing. $($remoto.Mensaje)" }
                 continue
             }
-            if ($remoto.Estado -in 'FAILED', 'ABORTED') { Set-PGEstado $reg $remoto.Estado $remoto.Mensaje; continue }
             $sinReiniciar = $eq.ReinicioPendiente -or ($eq.UltimoArranque -and -not $reinicio)
+            if ($remoto.Estado -eq 'FAILED' -and $remoto.Reinicio) {
+                if ($sinReiniciar) { Set-PGEstado $reg 'FAILED REBOOT' "$($remoto.Mensaje).$(Get-PGMotivoNoReinicio $reg.DNS $reg.Inicio)"; continue }
+                Restore-PGWindowsUpdate $reg.DNS
+                Set-PGEstado $reg 'FAILED' "Already rebooted. Install again. $($remoto.Mensaje)"; continue
+            }
+            if ($remoto.Estado -in 'FAILED', 'ABORTED') { Set-PGEstado $reg $remoto.Estado $remoto.Mensaje; continue }
             if (($remoto.Estado -in 'REBOOT', 'PRE-REBOOT') -and $sinReiniciar) {
-                Set-PGEstado $reg 'REBOOT PENDING' "Reboot and verify again. $($remoto.Mensaje)"; continue
+                Set-PGEstado $reg 'REBOOT PENDING' "Reboot and verify again.$(Get-PGMotivoNoReinicio $reg.DNS $reg.Inicio) $($remoto.Mensaje)"; continue
             }
             if ($remoto.Estado -eq 'PRE-REBOOT') {
                 # Windows Update stays paused until the rest is installed.
                 Set-PGEstado $reg 'READY TO CONTINUE' "Reboot done. Install this server again: $($remoto.Mensaje)"; continue
+            }
+
+            if ($reg.Origen -eq 'Rollback') {
+                Restore-PGWindowsUpdate $reg.DNS
+                $obj = ConvertTo-PGVersion (($reg.Objetivos -split '=')[-1])
+                if ($obj -and $eq.UBR -gt $obj.Revision) { Set-PGEstado $reg 'FAILED' "Rollback not effective: the build is still $($eq.Build).$($eq.UBR) (expected $($obj.Build).$($obj.Revision))"; continue }
+                $sv = Test-PGServicios $reg.Servidor $reg.DNS $reg.Plan $Config
+                Set-PGNoAprobado $reg.Plan $reg.Servidor '[Rolled back]'
+                Remove-PGTrabajoRemoto $reg.DNS $reg.Job
+                Set-PGEstado $reg 'ROLLED BACK' "Build $($eq.Build).$($eq.UBR). Its rows are now NO in the plan. $($sv.Detalle)"
+                continue
             }
 
             $falta = @(Get-PGNoAlcanzado $eq $reg.Objetivos)
@@ -1202,17 +1829,89 @@ function Test-PGPlan {
             }
             else {
                 Restore-PGWindowsUpdate $reg.DNS
+                # The patch is in: now, that the server still does its job.
+                $sv = Test-PGServicios $reg.Servidor $reg.DNS $reg.Plan $Config
+                if ($sv.Estado -ne 'OK') { Set-PGEstado $reg $sv.Estado "Build $($eq.Build).$($eq.UBR) is correct, but $($sv.Detalle)"; continue }
                 Remove-PGTrabajoRemoto $reg.DNS $reg.Job
                 Remove-PGPaquetesRemotos $reg.DNS
-                Set-PGEstado $reg 'VERIFIED' "Build $($eq.Build).$($eq.UBR)"
+                Set-PGEstado $reg 'VERIFIED' "Build $($eq.Build).$($eq.UBR). $($sv.Detalle)"
             }
         }
         catch { Write-PGLog "$($reg.Servidor): $($_.Exception.Message)" 'ERROR' }
     }
-    Show-PGAlertaReinicio $Plan
+    Show-PGAlertaReinicio $Plan -Todos:$Todos
+}
+
+# Servers with the patch correct but with services stopped (or that could not be compared).
+function Get-PGServiciosCaidos { param([string]$Plan) @(Get-PGPorVerificar -Plan $Plan -Todos | Where-Object { $_.Estado -in 'SERVICES DOWN', 'SERVICES UNKNOWN' }) }
+
+# You reviewed those services and accept the server as it is.
+function Confirm-PGServicios {
+    param([string[]]$Servidores)
+    foreach ($reg in @(Get-PGServiciosCaidos | Where-Object { $Servidores -contains $_.Servidor })) {
+        Remove-PGTrabajoRemoto $reg.DNS $reg.Job
+        Remove-PGPaquetesRemotos $reg.DNS
+        Set-PGEstado $reg 'VERIFIED' "Accepted by hand by $env:USERNAME. $($reg.Detalle)"
+    }
+}
+
+#endregion
+
+#region Rollback ------------------------------------------------------------------
+
+# Servers that can be rolled back: their last installation left a restore point.
+function Get-PGRollbackInfo {
+    foreach ($g in @(Get-PGEstado | Group-Object Servidor | Sort-Object Name)) {
+        $u = $g.Group | Sort-Object Inicio, Job | Select-Object -Last 1
+        if ($u.Estado -in 'ROLLED BACK', 'ROLLBACK DONE', 'DID NOT START', 'LAUNCHED') { continue }
+        $u
+    }
+}
+
+# What the restore point of a server says: build before, packages that would be removed. $null if there is none.
+function Get-PGPuntoRemoto {
+    param([string]$DNS, [string]$Plan)
+    try {
+        $r = Join-Path (Join-Path (Get-PGRutaRemota $DNS) '_restore') "restore_$(Get-PGPunto $Plan).json"
+        if (-not (Test-Path -LiteralPath $r)) { return $null }
+        Get-Content -LiteralPath $r -Raw -Encoding UTF8 | ConvertFrom-Json
+    }
+    catch { $null }
+}
+
+# Launches the rollback on those servers (one at a time) and waits. It never reboots: the reboot is scheduled afterwards (option T).
+function Invoke-PGRollback {
+    param($Registros, $Config)
+    $lista = @($Registros); $n = 0
+    foreach ($u in $lista) {
+        $n++
+        Write-PGLog "[$n/$($lista.Count)] Rollback of $($u.Servidor): live check..."
+        try {
+            if (-not (Test-PGNombreServidor $u.Servidor) -or -not (Test-PGDNSValido $u.DNS)) { throw 'invalid name' }
+            $pt = Get-PGPuntoRemoto $u.DNS $u.Plan
+            if (-not $pt) { throw 'there is no restore point of that plan on the server' }
+            $eq = Get-PGInventarioEquipo ([pscustomobject]@{ Nombre = $u.Servidor; DNS = $u.DNS; EsDC = $false })
+            if (-not $eq.Build -or $eq.Error) { throw "no access. $($eq.Error)" }
+            if ($eq.ReinicioPendiente) { throw 'it has a pending reboot. Reboot first and then roll back' }
+            $act = Get-PGTrabajoActivo $u.DNS $eq.UltimoArranque
+            if ($act) { throw "something is being installed on it ($($act.Mensaje))" }
+            Remove-PGTrabajoRemoto $u.DNS $u.Job
+            $job = '{0}_{1:yyyyMMddHHmmss}' -f $u.Servidor, (Get-Date)
+            $reg = [pscustomobject]@{ Plan = $u.Plan; Servidor = $u.Servidor; DNS = $u.DNS; Anillo = $u.Anillo; Job = $job; Inicio = (Get-Date -Format s)
+                Objetivos = "Windows=10.0.$($pt.Build).$($pt.UBR)"; Origen = 'Rollback'; Estado = ''; Detalle = '' }
+            $j = New-PGJobRemoto -Servidor $u.Servidor -DNS $u.DNS -Job $job -Config $Config -Contenido @{ Modo = 'Rollback'; Origen = 'Rollback'; Punto = (Get-PGPunto $u.Plan); Pasos = @() }
+            if ($j.Estado) { Set-PGEstado $reg $j.Estado $j.Detalle; continue }
+            Set-PGEstado $reg 'LAUNCHED' 'Rollback started'
+            Wait-PGTrabajos @($reg) $Config 'Rolling back. Live progress:'
+        }
+        catch { Write-PGLog "$($u.Servidor): not rolled back, $($_.Exception.Message)" 'WARN' }
+    }
+    Show-PGAlertaReinicio -Todos
 }
 
 #endregion
 
 Export-ModuleMember -Function Get-PGUltimoAlcance, Show-PGAnalisis, Initialize-PGInstalacion, New-PGPlan, Get-PGUltimoPlan, Get-PGAprobados, Get-PGPasos, Test-PGOferta, Set-PGAprobacionAuto, Show-PGResumenAnillos, Get-PGManuales, Get-PGManualesInfo, Get-PGNoManualesInfo, Move-PGAManual, Test-PGObjetivoSospechoso, Get-PGPorContinuar, Resume-PGPlan, Get-PGFilasInstalables, Get-PGPaquetesNecesarios, Invoke-PGDescargaPaquetes,
-    Get-PGEstado, Install-PGPlan, Test-PGPlan, Restore-PGWindowsUpdate, Show-PGAlertaReinicio, Test-PGDNSValido, Get-PGReinicioPendiente, Convert-PGFechaHora, Get-PGReinicios, New-PGTareaReinicio, Remove-PGTareaReinicio, Get-PGFallidos, Get-PGDiferidos, Set-PGDiferido
+    Get-PGEstado, Install-PGPlan, Test-PGPlan, Restore-PGWindowsUpdate, Show-PGAlertaReinicio, Test-PGDNSValido, Get-PGReinicioPendiente, Convert-PGFechaHora, Get-PGReinicios, New-PGTareaReinicio, Remove-PGTareaReinicio, Get-PGFallidos, Get-PGDiferidos, Set-PGDiferido,
+    Get-PGPorVerificar, Get-PGServiciosCaidos, Confirm-PGServicios, Get-PGRollbackInfo, Get-PGPuntoRemoto, Invoke-PGRollback, Get-PGValidacionConfig, Get-PGUltimoRegistro, Get-PGTablero,
+    Get-PGFallasPrevias, Get-PGPruebasPropias, Get-PGBloqueoAnillo, Test-PGReinicioLocal, Test-PGEsEstaMaquina, Get-PGHostFisico, Get-PGOrdenReinicio, Send-PGReinicio, Invoke-PGReinicioAhora, Get-PGFilasInstalables, Get-PGEstadoRemoto, Get-PGRutaRemota, Get-PGPunto, Get-PGRolManual

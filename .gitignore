@@ -8,6 +8,7 @@ Logs/*
 Plans/
 Packages/
 servers.txt
+config.previous.json
 estado.json
 trabajo.json
 install.log

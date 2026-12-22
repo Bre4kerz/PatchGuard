@@ -1,0 +1,4 @@
+{
+  "Note": "Your own checks, done before patching, right before rebooting and after rebooting. Server: name, or * for all. Type: url, port, service, file or script (it runs on the server as SYSTEM; exit code 0 = correct). Contains (optional, url): text that the page must have. Example: { \"Server\": \"APP01\", \"Name\": \"ERP login\", \"Type\": \"url\", \"Value\": \"http://app01:8080/login\", \"Contains\": \"Password\" }",
+  "Checks": []
+}

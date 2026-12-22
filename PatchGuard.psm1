@@ -22,13 +22,26 @@ $script:AnioSQL = @{ 11 = '2012'; 12 = '2014'; 13 = '2016'; 14 = '2017'; 15 = '2
 
 #region Utilidades -----------------------------------------------------------------
 
+# The window (PatchGuard.App.ps1) runs the operations in a background runspace and leaves two things there:
+#   $global:PGSink     queue where the engine leaves what is happening (log lines, progress, state of each server)
+#   $global:PGControl  shared table: Parar = the person pressed Stop
+# Without them (console menus, -Automatic) everything is written on screen as always.
+function Send-PGEvento {
+    param([string]$Tipo, [hashtable]$Datos = @{})
+    if (-not $global:PGSink) { return }
+    $Datos.Tipo = $Tipo; $Datos.Hora = Get-Date
+    $global:PGSink.Enqueue($Datos)
+}
+function Test-PGParar { [bool]($global:PGControl -and $global:PGControl.Parar) }
+
 function Write-PGLog {
     param(
         [string]$Mensaje,
         [ValidateSet('INFO', 'WARN', 'ERROR')][string]$Nivel = 'INFO'
     )
     $linea = '{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Nivel, $Mensaje
-    if ($script:Log) { Add-Content -Path $script:Log -Value $linea -Encoding UTF8 }
+    if ($script:Log) { for ($i = 1; $i -le 5; $i++) { try { Add-Content -Path $script:Log -Value $linea -Encoding UTF8 -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds (40 * $i) } } }
+    if ($global:PGSink) { Send-PGEvento 'log' @{ Nivel = $Nivel; Texto = $Mensaje }; return }
     $color = @{ INFO = 'Gray'; WARN = 'Yellow'; ERROR = 'Red' }[$Nivel]
     Write-Host $linea -ForegroundColor $color
 }
@@ -36,12 +49,12 @@ function Write-PGLog {
 # Column names: the code works with internal names; everything the user sees (CSV files, tables, reports)
 # goes through these two functions so it is shown in English. Import accepts both English and old Spanish headers.
 $script:MapaColumnas = [ordered]@{
-    Servidor = 'Server'; Componente = 'Component'; Instalado = 'Installed'; Objetivo = 'Target'; CVEsPendientes = 'PendingCVEs'
+    Servidor = 'Server'; Componente = 'Component'; Instalado = 'Installed'; Objetivo = 'Target'; CVEsPendientes = 'PendingCVEs'; CVEsExplotados = 'ExploitedCVEs'
     Explotada = 'Exploited'; Expuesto = 'Exposed'; EsDC = 'IsDC'; ReinicioPendiente = 'RebootPending'; Fuente = 'Source'
     Estado = 'Status'; Puntaje = 'Score'; Prioridad = 'Priority'; Detalle = 'Detail'; Impacto = 'Impact'; Parche = 'Patch'
     Aprobar = 'Approve'; Anillo = 'Ring'; Rol = 'Role'; Accion = 'Action'; Motivo = 'Reason'; CVEsVigilados = 'WatchedCVEs'
     Inicio = 'Start'; Objetivos = 'Targets'; Origen = 'Origin'; Nombre = 'Name'; Instalacion = 'Install'
-    Nota = 'Note'; Etiqueta = 'Label'; Grupo = 'Group'; Prueba = 'Check'; Solucion = 'Fix'; Reparar = 'Repair'; SO = 'OS'; UltimoArranque = 'LastBoot'; UltimoLogon = 'LastLogon'; NivelNET4 = 'NET4Level'; NivelNET35 = 'NET35Level'; Instancia = 'Instance'; Edicion = 'Edition'; Productos = 'Products'; Fecha = 'Date'; Creado = 'Created'; Tamano = 'Size'; Algoritmo = 'Algorithm'; Archivo = 'File'; Mes = 'Month'; Titulo = 'Title'; Producto = 'Product'
+    Nota = 'Note'; Etiqueta = 'Label'; Grupo = 'Group'; Prueba = 'Check'; Solucion = 'Fix'; Reparar = 'Repair'; SO = 'OS'; UltimoArranque = 'LastBoot'; UltimoLogon = 'LastLogon'; NivelNET4 = 'NET4Level'; NivelNET35 = 'NET35Level'; ClusterNombre = 'ClusterName'; Instancia = 'Instance'; Edicion = 'Edition'; Productos = 'Products'; Fecha = 'Date'; Creado = 'Created'; Tamano = 'Size'; Algoritmo = 'Algorithm'; Archivo = 'File'; Mes = 'Month'; Titulo = 'Title'; Producto = 'Product'; Enviado = 'SentTo'
 }
 function ConvertTo-PGVista {
     param([Parameter(ValueFromPipeline)]$Fila)
@@ -66,12 +79,21 @@ function Export-PGCsv {
     param([Parameter(Mandatory, Position = 0)][string]$Ruta, [Parameter(ValueFromPipeline)]$Fila)
     begin { $acum = New-Object System.Collections.ArrayList }
     process { if ($null -ne $Fila) { [void]$acum.Add($Fila) } }
-    end { @($acum | ConvertTo-PGVista) | Export-Csv -LiteralPath $Ruta -NoTypeInformation -Encoding UTF8 }
+    end {
+        # The window reads these files while an operation writes them: a sharing failure is retried.
+        for ($i = 1; ; $i++) {
+            try { @($acum | ConvertTo-PGVista) | Export-Csv -LiteralPath $Ruta -NoTypeInformation -Encoding UTF8 -ErrorAction Stop; break }
+            catch { if ($i -ge 8 -or $_.Exception.GetBaseException() -isnot [IO.IOException] -or $_.Exception.GetBaseException() -is [IO.DirectoryNotFoundException]) { throw }; Start-Sleep -Milliseconds (60 * $i) }
+        }
+    }
 }
 function Import-PGCsv {
     param([Parameter(Mandatory, Position = 0)][string]$Ruta)
     # Plans from earlier versions marked SQL rows as "SQL: install by hand": now PatchGuard installs them too.
-    @(Import-Csv -LiteralPath $Ruta | ConvertFrom-PGVista | ForEach-Object { if ($_.PSObject.Properties['Accion'] -and $_.Accion -eq 'SQL: install by hand') { $_.Accion = 'Install' }; $_ })
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Ruta)
+    $fs = [IO.File]::Open($full, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try { $txt = (New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)).ReadToEnd() } finally { $fs.Dispose() }
+    @($txt | ConvertFrom-Csv | ConvertFrom-PGVista | ForEach-Object { if ($_.PSObject.Properties['Accion'] -and $_.Accion -eq 'SQL: install by hand') { $_.Accion = 'Install' }; $_ })
 }
 
 function Initialize-PGSesion {
@@ -92,7 +114,7 @@ function Test-PGAdmin {
 
 # If the session is not elevated, offers to reopen PatchGuard through the Windows UAC prompt. Returns $true if the new window was opened.
 function Request-PGElevacion {
-    param([Parameter(Mandatory)][string]$Script, [string[]]$Argumentos = @(), [switch]$SinPreguntar)
+    param([Parameter(Mandatory)][string]$Script, [string[]]$Argumentos = @(), [switch]$SinPreguntar, [switch]$Ventana)
     Write-Host 'This PowerShell window is not running as administrator.' -ForegroundColor Yellow
     Write-Host 'PatchGuard can reopen as administrator: Windows will show the UAC prompt. Use a domain administrator account (with rights on the servers).' -ForegroundColor Yellow
     if (-not $SinPreguntar) {
@@ -101,7 +123,8 @@ function Request-PGElevacion {
     }
     try {
         $exe = (Get-Process -Id $PID).Path
-        $lista = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-NoExit', '-File', ('"{0}"' -f $Script)) + @($Argumentos)
+        $lista = @('-NoProfile', '-ExecutionPolicy', 'Bypass') + @(if ($Ventana) { '-WindowStyle', 'Minimized' }) + @(if (-not $Ventana) { '-NoExit' }) + @('-File', ('"{0}"' -f $Script)) + @($Argumentos)
+        # Not Start-Process -WindowStyle Minimized: Windows would also minimize the PatchGuard window.
         Start-Process -FilePath $exe -ArgumentList $lista -Verb RunAs -WorkingDirectory (Split-Path -Parent $Script) -ErrorAction Stop
         Write-Host 'A new window was opened as administrator. Continue there; this one can be closed.' -ForegroundColor Green
         $true
@@ -233,6 +256,9 @@ function Get-PGServidoresManuales {
     if (Test-Path -LiteralPath $ruta) {
         $lineas = @(Get-Content -LiteralPath $ruta | ForEach-Object { ($_ -replace '#.*$', '').Trim() } | Where-Object { $_ })
     }
+    # Added by hand in the window (config.json -> Agregar): with them there is no need to ask.
+    if (-not $lineas.Count -and @($Config.Agregar | Where-Object { $_ }).Count) { return }
+    if (-not $lineas.Count -and $global:PGSink) { throw 'This machine is not in a domain and there is no list of servers yet. Use "Add server" in the Inventory tab.' }
     if (-not $lineas.Count) {
         Write-Host ''
         Write-Host ' This machine is not in a domain (or Active Directory does not answer): servers are taken from servers.txt.' -ForegroundColor Yellow
@@ -260,12 +286,23 @@ function Get-PGServidoresManuales {
 
 function Get-PGServidores {
     param($Config)
+    $lista = $null
     if (Test-PGEnDominio) {
-        try { return @(Get-PGServidoresAD $Config) }
+        try { $lista = @(Get-PGServidoresAD $Config) }
         catch { Write-PGLog "Active Directory did not answer ($($_.Exception.Message)): using servers.txt" 'WARN' }
     }
     else { Write-PGLog 'This machine is not in a domain: standalone mode (servers.txt)' 'WARN' }
-    @(Get-PGServidoresManuales $Config)
+    if ($null -eq $lista) { $lista = @(Get-PGServidoresManuales $Config) }
+    # Servers outside the domain that were added by hand (config.json -> Agregar).
+    $ya = @{}; foreach ($s in $lista) { $ya[[string]$s.Nombre] = $true; $ya[[string]$s.DNS] = $true }
+    foreach ($a in @($Config.Agregar | Where-Object { $_ })) {
+        $n = if ($a -match '^\d{1,3}(\.\d{1,3}){3}$') { [string]$a } else { ([string]$a).Split('.')[0] }
+        if ($a -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$' -or $a -match '\.\.') { Write-PGLog "Agregar: '$a' is not a valid name, IP or DNS name (ignored)" 'WARN'; continue }
+        if ($ya[$n] -or $ya[[string]$a] -or @($Config.Excluir) -contains $n) { continue }
+        $ya[$n] = $true
+        $lista += [pscustomobject]@{ Nombre = $n; DNS = [string]$a; SO_AD = $null; EsDC = $false; UltimoLogon = $null }
+    }
+    $lista
 }
 
 function Get-PGServidoresAD {
@@ -333,6 +370,7 @@ function Get-PGInventarioEquipo {
         IIS = $false; ASPNET = $false; HyperV = $false; SQL = @()
         ADFS = $false; SharePoint = $false; Exchange = $false; ExchangeVersion = $null
         RRAS = $false; DNSServer = $false; ISCSI = $false; OpenSSH = $false
+        Cluster = $false; ClusterNombre = ''
         ReinicioPendiente = $false; UltimoArranque = $null; Error = ''
     }
     $inv.Ping  = [bool](Test-Connection -ComputerName $n -Count 1 -Quiet -ErrorAction SilentlyContinue)
@@ -368,6 +406,8 @@ function Get-PGInventarioEquipo {
             (Test-PGClave $hklm 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
             (Test-PGClave $hklm 'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
         $inv.SQL = @(Get-PGInstanciasSQL $hklm)
+        # A domain controller typed by hand (servers.txt, or a name in option T) is recognized too.
+        if ((Get-PGValor $hklm 'SYSTEM\CurrentControlSet\Control\ProductOptions' 'ProductType') -eq 'LanmanNT') { $inv.EsDC = $true }
 
         # Roles: detected by an installed, non-disabled service, or by the setup registry key.
         $inv.ADFS    = Test-PGServicio $hklm 'adfssrv'
@@ -376,6 +416,9 @@ function Get-PGInventarioEquipo {
         $inv.OpenSSH = Test-PGServicio $hklm 'sshd'
         $inv.ISCSI   = (Test-PGServicio $hklm 'WinTarget') -or ((Get-PGInicioServicio $hklm 'MSiSCSI') -eq 2)
         $inv.SharePoint = Test-PGServicio $hklm 'SPTimerV4'
+        # Failover cluster node (Hyper-V, SQL FCI / Always On, file server...): the service is only enabled on nodes that belong to a cluster.
+        $inv.Cluster = Test-PGServicio $hklm 'ClusSvc'
+        if ($inv.Cluster) { $inv.ClusterNombre = [string](Get-PGValor $hklm 'Cluster' 'ClusterName') }
         $exk = 'SOFTWARE\Microsoft\ExchangeServer\v15\Setup'
         if (Test-PGClave $hklm $exk) {
             $inv.Exchange = $true
@@ -426,6 +469,7 @@ function Get-PGInventario {
         $listos = @($tareas | Where-Object { $_.Handle.IsCompleted }).Count
         Write-PGAvance ('   Inventory {0} {1} of {2} servers  {3}' -f (Get-PGBarraDescarga (100 * $listos / $lista.Count)), $listos, $lista.Count, (Format-PGReloj ((Get-Date) - $ini)))
         if ($listos -ge $lista.Count) { break }
+        if (Test-PGParar) { Write-PGAvance -Fin; foreach ($t in $tareas) { try { [void]$t.PS.BeginStop($null, $null) } catch { } }; throw 'You stopped the inventory: nothing was saved' }
         Start-Sleep -Milliseconds 500
     }
     Write-PGAvance -Fin
@@ -481,6 +525,15 @@ function Test-PGArchivoJson {
 # Progress line redrawn on the same row (console) or printed every 3 s (redirected output).
 function Write-PGAvance {
     param([string]$Texto, [switch]$Fin, [switch]$Forzar)
+    if ($global:PGSink) {
+        # Twice per second is enough for the window.
+        if ($Fin) { Send-PGEvento 'avance' @{ Fin = $true; Texto = ''; Pct = $null }; $script:PGAvanceUltimo = $null; return }
+        if ($script:PGAvanceUltimo -and ((Get-Date) - $script:PGAvanceUltimo).TotalMilliseconds -lt 450) { return }
+        $script:PGAvanceUltimo = Get-Date
+        $pct = if ($Texto -match '\[[#-]+\s*(\d{1,3})%\]') { [int]$Matches[1] } else { $null }
+        Send-PGEvento 'avance' @{ Fin = $false; Pct = $pct; Texto = (($Texto -replace '\[[#-]+\s*\d{1,3}%\]' -replace '\s\[[|/\\-]\]' -replace '\s*Q = stop waiting\s*\|?' -replace '\s{2,}', '  ').Trim()) }
+        return
+    }
     $consola = $false
     try { $consola = -not [Console]::IsOutputRedirected } catch { }
     if ($consola) {
@@ -545,8 +598,10 @@ function Copy-PGConAvance {
         while (($n = $ent.Read($buf, 0, $buf.Length)) -gt 0) {
             $sal.Write($buf, 0, $n)
             $hecho += $n
+            if (Test-PGParar) { throw 'you stopped the copy (it continues from here next time)' }
             if (((Get-Date) - $ult).TotalSeconds -ge 1) {
                 $ult = Get-Date
+                if ($global:PGSink -and $Etiqueta) { Send-PGEvento 'servidor' @{ Servidor = $Etiqueta; Estado = 'COPYING'; Pct = [int](100 * $hecho / [math]::Max(1, $total)); Mensaje = ('Copying {0}, {1:N0} of {2:N0} MB' -f (Split-Path $Origen -Leaf), ($hecho / 1MB), ($total / 1MB)); Inicio = $inicio } }
                 $seg = [math]::Max(1, ((Get-Date) - $inicio).TotalSeconds)
                 Write-PGAvance ('   {0} copying {1} {2} {3:N0} of {4:N0} MB  {5}  {6:N1} MB/s' -f $Etiqueta, (Split-Path $Origen -Leaf | ForEach-Object { if ($_.Length -gt 28) { $_.Substring(0, 25) + '...' } else { $_ } }), (Get-PGBarraDescarga (100 * $hecho / [math]::Max(1, $total))), ($hecho / 1MB), ($total / 1MB), (Format-PGReloj ((Get-Date) - $inicio)), ((($hecho - $desde) / 1MB) / $seg))
             }
@@ -635,16 +690,19 @@ function Invoke-PGDescarga {
             if (-not (Wait-PGTarea $r $espera ('{0}{1}: no new data ({2:N0} MB received)' -f $Prefijo, $Etiqueta, ($total / 1MB)))) { throw ('No data for {0} s (received {1:N1} MB)' -f $dc.SinDatosSeg, ($total / 1MB)) }
             $n = $r.Result
             if ($n -le 0) { break }
+            if (Test-PGParar) { throw 'You stopped the download' }
             $fs.Write($buf, 0, $n)
             $total += $n
             if (((Get-Date) - $inicio).TotalMinutes -gt $dc.TotalMin) { throw ('{0} min passed without finishing (received {1:N1} MB)' -f $dc.TotalMin, ($total / 1MB)) }
-            if (((Get-Date) - $ultimo).TotalSeconds -ge 3) {
+            if (((Get-Date) - $ultimo).TotalSeconds -ge $(if ($global:PGSink) { 1 } else { 3 })) {
                 $ultimo = Get-Date
                 $seg = [math]::Max(1, ((Get-Date) - $inicio).TotalSeconds)
                 $vel = ('{0:N1} MB/s' -f (($total / 1MB) / $seg))
+                if ($global:PGSink) { Send-PGEvento 'descarga' @{ Etiqueta = $Etiqueta; MB = ($total / 1MB); TotalMB = ($totalEsperado / 1MB); Pct = $(if ($totalEsperado -gt 0) { [int](100 * $total / $totalEsperado) }); Seg = $seg; Velocidad = $vel } }
                 $txt = if ($totalEsperado -gt 0) { ('   {0}{1} {2} {3:N0} of {4:N0} MB  {5:00}:{6:00}  {7}' -f $Prefijo, $Etiqueta, (Get-PGBarraDescarga (100 * $total / $totalEsperado)), ($total / 1MB), ($totalEsperado / 1MB), [int][math]::Floor($seg / 60), [int]($seg % 60), $vel) }
                        else { ('   {0}{1}: {2:N1} MB received  {3:00}:{4:00}  {5}' -f $Prefijo, $Etiqueta, ($total / 1MB), [int][math]::Floor($seg / 60), [int]($seg % 60), $vel) }
-                if ($consola) { Write-Host ("`r" + $txt.PadRight(100)) -NoNewline -ForegroundColor DarkGray; $linea = $true }
+                if ($global:PGSink) { Write-PGAvance $txt }
+                elseif ($consola) { Write-Host ("`r" + $txt.PadRight(100)) -NoNewline -ForegroundColor DarkGray; $linea = $true }
                 else { Write-Host $txt -ForegroundColor DarkGray }
             }
         }
@@ -685,6 +743,7 @@ function Format-PGEdad {
 #  - If the download fails and a complete local copy exists, that copy is used.
 function Sync-PGArchivo {
     param([string]$Etiqueta, [string]$Url, [string]$Ruta, [hashtable]$Encabezados = @{}, $Config, [switch]$Refrescar, [switch]$Forzar)
+    if (Test-PGParar) { throw 'You stopped the download' }
     $dc = Get-PGDescargaConfig $Config
     $existe = Test-PGArchivoJson $Ruta
     if ($existe -and -not $Forzar) {
@@ -703,7 +762,7 @@ function Sync-PGArchivo {
         }
         catch {
             $msg = $_.Exception.GetBaseException().Message
-            if ($msg -match '^HTTP 4\d\d') { break }
+            if ($msg -match '^HTTP 4\d\d' -or (Test-PGParar)) { break }
             if ($i -lt [int]$dc.Reintentos) {
                 Write-PGLog "$Etiqueta failed ($msg). Retry $($i + 1) of $([int]$dc.Reintentos)" 'WARN'
                 Start-Sleep -Seconds (3 * ($i + 1))
@@ -892,6 +951,35 @@ function Get-PGLineaBase {
     if (Test-Path $ruta) { Get-Content $ruta -Raw -Encoding UTF8 | ConvertFrom-Json }
 }
 
+# End of support of each Windows Server and SQL Server version (soporte.json). Without the file there are no notices.
+function Get-PGSoporte {
+    $ruta = Join-Path $script:Raiz 'soporte.json'
+    if (Test-Path $ruta) { Get-Content $ruta -Raw -Encoding UTF8 | ConvertFrom-Json }
+}
+
+# Month (first day) of the last Patch Tuesday that should already be published. One day of margin.
+function Get-PGMesEsperado {
+    param([datetime]$Hoy = (Get-Date))
+    $m = New-Object datetime $Hoy.Year, $Hoy.Month, 1
+    $martes = $m.AddDays((([int][DayOfWeek]::Tuesday - [int]$m.DayOfWeek + 7) % 7) + 7)
+    if ($Hoy -ge $martes.AddDays(1)) { $m } else { $m.AddMonths(-1) }
+}
+
+# Month of the newest data available: the last MSRC bulletin processed or the local baseline. $null if there is no way to know.
+function Get-PGMesDatos {
+    param($Correcciones, $Base)
+    $en = [Globalization.CultureInfo]::GetCultureInfo('en-US')
+    $max = $null; $d = [datetime]::MinValue
+    foreach ($x in @($Correcciones | ForEach-Object { [string]$_.Mes } | Select-Object -Unique)) {
+        if ([datetime]::TryParseExact($x, 'yyyy-MMM', $en, 'None', [ref]$d) -and (-not $max -or $d -gt $max)) { $max = $d }
+    }
+    if ($Base -and $Base.Fecha -and [datetime]::TryParseExact([string]$Base.Fecha, 'yyyy-MM-dd', $en, 'None', [ref]$d)) {
+        $d = New-Object datetime $d.Year, $d.Month, 1
+        if (-not $max -or $d -gt $max) { $max = $d }
+    }
+    $max
+}
+
 #endregion
 
 #region Evaluation ---------------------------------------------------------------
@@ -907,7 +995,7 @@ function New-PGResultado {
         Instalado = if ($Instalado) { [string]$Instalado } else { '' }
         Objetivo = ''; KB = ''; CVEsPendientes = 0; Explotada = $false; KEV = $false; CVSS = 0.0
         Expuesto = $Expuesto; EsDC = $Equipo.EsDC; ReinicioPendiente = $Equipo.ReinicioPendiente
-        Fuente = ''; Estado = ''; Puntaje = 0; Prioridad = '-'; Detalle = ''
+        Fuente = ''; Estado = ''; Puntaje = 0; Prioridad = '-'; Detalle = ''; CVEsExplotados = ''
     }
 
     $objetivo = $null
@@ -933,6 +1021,7 @@ function New-PGResultado {
             $r.CVEsPendientes = @($pend | ForEach-Object { $_.CVE } | Sort-Object -Unique).Count
             $r.Explotada = [bool](@($pend | Where-Object { $_.Explotada }).Count)
             $r.KEV       = [bool](@($pend | Where-Object { $_.KEV }).Count)
+            $r.CVEsExplotados = @($pend | Where-Object { $_.KEV -or $_.Explotada } | ForEach-Object { $_.CVE } | Sort-Object -Unique) -join '; '
             if ($pend.Count) { $r.CVSS = ($pend | Measure-Object CVSS -Maximum).Maximum }
             $r.Estado = if ($Instalado -lt $objetivo) { 'OUTDATED' } else { 'OK' }
         }
@@ -951,7 +1040,45 @@ function New-PGResultado {
     [pscustomobject]$r
 }
 
+# Evaluation plus two notices: products at (or near) their end of support, and data that is too old to say "OK".
 function Get-PGEvaluacion {
+    param($Inventario, $Correcciones, $Config, [datetime]$Hoy = (Get-Date))
+    $sop = Get-PGSoporte
+    $esu = @($Config.ESU | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    $builds = @{}; foreach ($e in @($Inventario)) { $builds[[string]$e.Nombre] = [string]$e.Build }
+    $datos = Get-PGMesDatos $Correcciones (Get-PGLineaBase)
+    $viejo = $datos -and $datos -lt (Get-PGMesEsperado $Hoy)
+    if ($viejo) { Write-PGLog ('The vulnerability data only reaches {0:yyyy-MM}: a later monthly patch is already published. What looks up to date is marked REVIEW. Update the sources (MSRC) or baseline.json' -f $datos) 'WARN' }
+    $avisados = @{}
+    foreach ($r in @(Get-PGEvaluacionBase $Inventario $Correcciones $Config)) {
+        $nota = @()
+        if ($viejo -and $r.Estado -eq 'OK') { $r.Estado = 'REVIEW'; $nota += ('Up to date only against data of {0:yyyy-MM}; there is a newer monthly patch' -f $datos) }
+        $clave = ''; $fin = $null
+        if ($r.Componente -eq 'Windows') { $clave = $builds[[string]$r.Servidor]; if ($sop) { $fin = $sop.Windows.$clave } }
+        elseif ($r.Componente -match '^SQL (\d{4}) ') { $clave = "SQL$($Matches[1])"; if ($sop) { $fin = $sop.SQL.($Matches[1]) } }
+        if ($fin -and $r.Estado -ne 'UNSUPPORTED' -and $esu -notcontains $clave) {
+            $f = [datetime]::ParseExact([string]$fin, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+            $dias = [int]($f - $Hoy.Date).TotalDays
+            if ($dias -lt 0) {
+                $nota += "Out of support since ${fin}: new patches need paid Extended Security Updates (ESU). Replace, isolate, or add '$clave' to ESU in config.json"
+                # What is still outdated keeps its state so that its last patches get installed.
+                if ($r.Estado -ne 'OUTDATED') { $r.Estado = 'UNSUPPORTED'; $r.Prioridad = 'High'; $r.Puntaje = 70 }
+            }
+            elseif ($dias -le 180) { $nota += "End of support in $dias days ($fin)" }
+            if ($nota.Count -and $dias -le 180 -and -not $avisados.ContainsKey($clave)) { $avisados[$clave] = @($fin, $dias, 0) }
+            if ($avisados.ContainsKey($clave)) { $avisados[$clave][2]++ }
+        }
+        if ($nota.Count) { $r.Detalle = (@($r.Detalle) + $nota | Where-Object { $_ }) -join '. ' }
+        $r
+    }
+    foreach ($k in $avisados.Keys) {
+        $n = if ($k -like 'SQL*') { 'SQL Server ' + $k.Substring(3) } else { $script:NombreSO[$k] }
+        $a = $avisados[$k]
+        Write-PGLog ("END OF SUPPORT: $n $(if ($a[1] -lt 0) { "ended on $($a[0])" } else { "ends on $($a[0]) ($($a[1]) days left)" }). Affected: $($a[2])") 'WARN'
+    }
+}
+
+function Get-PGEvaluacionBase {
     param($Inventario, $Correcciones, $Config)
     $base = Get-PGLineaBase
     $idx = @{}
@@ -1055,6 +1182,7 @@ function Get-PGRoles {
     if ($Equipo.ASPNET) { $r += 'ASP.NET' }
     if (@($Equipo.SQL | Where-Object { $_ }).Count) { $r += 'SQL' }
     if ($Equipo.HyperV) { $r += 'Hyper-V' }
+    if ($Equipo.Cluster) { $r += 'Cluster' }
     if ($Equipo.Exchange) { $r += 'Exchange' }
     if ($Equipo.SharePoint) { $r += 'SharePoint' }
     if ($Equipo.ADFS) { $r += 'AD FS' }
@@ -1172,7 +1300,7 @@ function Show-PGVigilancia {
 
     Write-Host ''
     Write-Host 'Active roles in the domain' -ForegroundColor Cyan
-    $roles = foreach ($rol in 'DC', 'IIS', 'ASP.NET', 'SQL', 'Hyper-V', 'Exchange', 'SharePoint', 'AD FS', 'DNS', 'RRAS', 'iSCSI', 'OpenSSH') {
+    $roles = foreach ($rol in 'DC', 'IIS', 'ASP.NET', 'SQL', 'Hyper-V', 'Cluster', 'Exchange', 'SharePoint', 'AD FS', 'DNS', 'RRAS', 'iSCSI', 'OpenSSH') {
         $g = @($inv | Where-Object { @(Get-PGRoles $_) -contains $rol })
         [pscustomobject]@{ Role = $rol; Servers = $g.Count; Machines = (@($g | Select-Object -First 8 | ForEach-Object { $_.Nombre }) -join ', ') }
     }
@@ -1228,77 +1356,11 @@ function Show-PGVigilancia {
 
 #region Report ------------------------------------------------------------------
 
-function Export-PGReporte {
-    param($Evaluacion, $Inventario, $Config)
-    $carpeta = Join-Path $script:Raiz 'Reports'
-    $sello = '{0:yyyyMMdd_HHmm}' -f (Get-Date)
-    $csv  = Join-Path $carpeta "PatchGuard_$($Config.Cliente)_$sello.csv"
-    $html = Join-Path $carpeta "PatchGuard_$($Config.Cliente)_$sello.html"
-
-    $orden = @($Evaluacion | Sort-Object @{ Expression = 'Puntaje'; Descending = $true }, Servidor, Componente)
-    $orden | Export-PGCsv $csv
-
-    $enc = { param($t) [Net.WebUtility]::HtmlEncode([string]$t) }
-    $filas = foreach ($r in $orden) {
-        $clase = switch ($r.Estado) { 'OK' { 'ok' } 'OUTDATED' { 'outdated' } default { 'review' } }
-        $alerta = @()
-        if ($r.KEV) { $alerta += 'KEV' }
-        if ($r.Explotada) { $alerta += 'Exploited' }
-        if ($r.Expuesto) { $alerta += 'Exposed' }
-        if ($r.EsDC) { $alerta += 'DC' }
-        if ($r.ReinicioPendiente) { $alerta += 'Reboot pending' }
-        '<tr class="{0}"><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5}</td><td>{6}</td><td>{7}</td><td>{8}</td><td>{9}</td><td>{10}</td><td>{11}</td></tr>' -f $clase,
-            (& $enc $r.Prioridad), (& $enc $r.Servidor), (& $enc $r.Componente), (& $enc $r.Instalado),
-            (& $enc $r.Objetivo), (& $enc $r.KB), $r.CVEsPendientes, (& $enc ($alerta -join ', ')),
-            (& $enc $r.Estado), (& $enc $r.Fuente), (& $enc $r.Detalle)
-    }
-
-    $inv = @($Inventario)
-    $total = $inv.Count
-    $sinAcceso = @($inv | Where-Object { -not $_.Build }).Count
-    $faltan = @($orden | Where-Object { $_.Estado -eq 'OUTDATED' } | ForEach-Object { $_.Servidor } | Sort-Object -Unique).Count
-    $criticos = @($orden | Where-Object { $_.Prioridad -eq 'Critical' }).Count
-
-    $doc = @"
-<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>PatchGuard - $(& $enc (Get-PGEtiqueta))</title>
-<style>
-body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#222}
-h1{font-size:20px;margin:0 0 4px}.sub{color:#666;margin-bottom:16px}
-.kpi{display:inline-block;margin:0 24px 16px 0}.kpi b{display:block;font-size:24px}
-table{border-collapse:collapse;width:100%;font-size:13px}
-th,td{border-bottom:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}
-th{background:#f3f3f3}tr.outdated td:nth-child(9){color:#b00020;font-weight:600}
-tr.ok td:nth-child(9){color:#1b7f3b}tr.review td:nth-child(9){color:#a15c00;font-weight:600}
-.nota{color:#666;font-size:12px;margin-top:16px}
-</style></head><body>
-<h1>Patch status: $(& $enc (Get-PGEtiqueta))</h1>
-<div class="sub">Generated $(Get-Date -Format 'yyyy-MM-dd HH:mm') from $env:COMPUTERNAME</div>
-<div class="kpi"><b>$total</b>Servers</div>
-<div class="kpi"><b>$faltan</b>With pending patches</div>
-<div class="kpi"><b>$criticos</b>Critical pending</div>
-<div class="kpi"><b>$sinAcceso</b>No access</div>
-<table><tr><th>Priority</th><th>Server</th><th>Component</th><th>Installed</th><th>Target</th><th>KB</th><th>CVEs</th><th>Alerts</th><th>Status</th><th>Source</th><th>Detail</th></tr>
-$($filas -join "`n")
-</table>
-<p class="nota">Target: minimum fixed build according to the Microsoft bulletin (MSRC) or the local baseline. For .NET the highest version among the main framework files is compared, which is an approximation: confirm doubtful cases by checking the installed KB. KEV: vulnerability in the CISA Known Exploited Vulnerabilities catalog.</p>
-</body></html>
-"@
-    Set-Content $html $doc -Encoding UTF8
-    Write-PGLog "Report: $html"
-
-    if ($Config.Correo -and $Config.Correo.Habilitado) {
-        try {
-            Send-MailMessage -SmtpServer $Config.Correo.Servidor -Port $Config.Correo.Puerto -From $Config.Correo.De -To @($Config.Correo.Para) `
-                -Subject "PatchGuard $(Get-PGEtiqueta): $faltan servers with pending patches" -Body $doc -BodyAsHtml -Attachments $csv -Encoding UTF8
-            Write-PGLog 'Report sent by email'
-        }
-        catch { Write-PGLog "Could not send the email: $($_.Exception.Message)" 'WARN' }
-    }
-    $html
-}
+# Get-PGResumenReporte, Export-PGReporte...: in their own file, but part of this module.
+. (Join-Path $PSScriptRoot 'PatchGuard.Report.ps1')
 
 #endregion
 
 Export-ModuleMember -Function Get-PGRoles, Get-PGListaVigilancia, Get-PGVigilancia, Show-PGVigilancia, Write-PGLog, Initialize-PGSesion, Test-PGAdmin, Request-PGElevacion, Get-PGServidores, Get-PGServidoresManuales, Test-PGEnDominio, Get-PGEtiqueta, Get-PGInventarioEquipo,
-    Get-PGInventario, ConvertTo-PGVista, ConvertFrom-PGVista, Export-PGCsv, Import-PGCsv, Update-PGFuentes, Get-PGCorreccionesDesdeArchivos, Get-PGEvaluacion, Export-PGReporte, ConvertTo-PGVersion, Invoke-PGDescarga, Get-PGDescargaConfig, Get-PGBarraDescarga, Wait-PGTarea, Write-PGAvance, Format-PGReloj, Copy-PGConAvance
+    Get-PGInventario, ConvertTo-PGVista, ConvertFrom-PGVista, Export-PGCsv, Import-PGCsv, Update-PGFuentes, Get-PGCorreccionesDesdeArchivos, Get-PGEvaluacion, Export-PGReporte, ConvertTo-PGVersion, Invoke-PGDescarga, Get-PGDescargaConfig, Get-PGBarraDescarga, Wait-PGTarea, Write-PGAvance, Format-PGReloj, Copy-PGConAvance,
+    Send-PGEvento, Test-PGParar, Get-PGResumenReporte, Save-PGAnalisis, Send-PGReporte, Get-PGReporteHistorial, Get-PGReporteKB, Get-PGLineaBase, Get-PGSoporte, Get-PGMesDatos, Get-PGMesEsperado

@@ -1,10 +1,12 @@
 {
   "Cliente": "Client",
   "Excluir": [],
+  "Agregar": [],
   "SoloServidores": true,
   "MesesMSRC": 6,
   "TimeoutPuertoMs": 1500,
   "Proxy": "",
+  "ESU": [],
   "Instalacion": {
     "Anillos": {
       "1": [],
@@ -15,6 +17,15 @@
     "EspacioMinimoGB": 10,
     "TimeoutArranqueSeg": 120,
     "TimeoutInstalacionMin": 90,
+    "EsperaReinicioMin": 0,
+    "EsperaRegresoMin": 45,
+    "Validacion": {
+      "Servicios": true,
+      "Salud": true,
+      "EsperaMin": 5,
+      "Ignorar": [],
+      "Criticos": []
+    },
     "Auto": {
       "CantidadPiloto": 3,
       "Pilotos": [],
@@ -47,7 +58,8 @@
   "Interfaz": {
     "Estilo": "8bit",
     "Sonido": false,
-    "Tema": "Green"
+    "Tema": "Green",
+    "Ventana": "System"
   },
   "Descarga": {
     "CacheHoras": 24,

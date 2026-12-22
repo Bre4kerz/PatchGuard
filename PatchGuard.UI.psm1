@@ -6,7 +6,9 @@
     Optional config (config.json):  "Interfaz": { "Estilo": "8bit" | "ascii", "Sonido": false, "Tema": "Green" | "Normal" }
 #>
 
-$script:Ancho = 72          # inner width of the frame
+$script:Ancho = 72          # inner width of the menu frame
+$script:AnchoRack = 34      # width of the server rack, to the right of the menu
+$script:AnchoTotal = 110    # menu + 2 + rack. In a narrower window the rack is not drawn
 $script:Ultimo = @{}        # last option chosen per menu
 
 #region Glyphs and font --------------------------------------------------------------
@@ -86,6 +88,23 @@ function Set-PGTema {
         $raw.BackgroundColor = 'Black'
         $raw.ForegroundColor = 'Green'
         Clear-Host
+    }
+    catch { }
+    Expand-PGVentana
+}
+
+# Makes the window wide enough for the menu and the rack, if the screen allows it (it never makes it smaller).
+function Expand-PGVentana {
+    try {
+        if (-not (Test-PGInteractivo)) { return }
+        $raw = $Host.UI.RawUI
+        $v = $raw.WindowSize; $max = $raw.MaxPhysicalWindowSize
+        $w = [math]::Min([math]::Max($v.Width, $script:AnchoTotal + 2), $max.Width); $h = [math]::Min([math]::Max($v.Height, 30), $max.Height)
+        if ($w -le $v.Width -and $h -le $v.Height) { return }
+        $w = [math]::Max($w, $v.Width); $h = [math]::Max($h, $v.Height)
+        $b = $raw.BufferSize
+        if ($b.Width -lt $w -or $b.Height -lt $h) { $raw.BufferSize = New-Object System.Management.Automation.Host.Size ([math]::Max($b.Width, $w)), ([math]::Max($b.Height, $h)) }
+        $raw.WindowSize = New-Object System.Management.Automation.Host.Size $w, $h
     }
     catch { }
 }
@@ -182,14 +201,86 @@ function Invoke-PGSonido {
 
 #region Screens ---------------------------------------------------------------------
 
+# Writes pieces of one line: text, color, text, color... Returns nothing; -Fin ends the line.
+function Write-PGTrozos {
+    param([object[]]$Trozos, [switch]$Fin)
+    for ($i = 0; $i -lt $Trozos.Count; $i += 2) { if ("$($Trozos[$i])".Length) { Write-Host ([string]$Trozos[$i]) -NoNewline -ForegroundColor $Trozos[$i + 1] } }
+    if ($Fin) { Write-Host '' }
+}
+
+# How each state is drawn in the rack: group of the counters, color, LED and whether it blinks.
+function Get-PGLed {
+    param([string]$Estado)
+    switch ($Estado) {
+        'VERIFIED' { @{ Grupo = 'UP TO DATE'; Color = 'Green'; Led = '*'; Parpadea = $false } }
+        'OK'       { @{ Grupo = 'UP TO DATE'; Color = 'Green'; Led = '*'; Parpadea = $false } }
+        'REVIEW'   { @{ Grupo = 'REVIEW';   Color = 'Gray';   Led = '?'; Parpadea = $false } }
+        'NO ACCESS' { @{ Grupo = 'REVIEW';  Color = 'Gray';   Led = '?'; Parpadea = $false } }
+        'NO PATCH' { @{ Grupo = 'REVIEW';   Color = 'Gray';   Led = '#'; Parpadea = $false } }
+        'REBOOT'   { @{ Grupo = 'REBOOT';   Color = 'Yellow'; Led = '!'; Parpadea = $true } }
+        'FAILED'   { @{ Grupo = 'FAILED';   Color = 'Red';    Led = 'X'; Parpadea = $true } }
+        'SERVICES' { @{ Grupo = 'FAILED';   Color = 'Red';    Led = 'X'; Parpadea = $true } }
+        'WORKING'  { @{ Grupo = 'PENDING';  Color = 'White';  Led = '~'; Parpadea = $true } }
+        'ROLLBACK' { @{ Grupo = 'PENDING';  Color = 'Magenta'; Led = '<'; Parpadea = $false } }
+        default    { @{ Grupo = 'PENDING';  Color = 'Cyan';   Led = '-'; Parpadea = $false } }
+    }
+}
+
+# Counters to the right of the logo: 5 lines, each one as pieces (text, color).
+function Get-PGContadores {
+    param($Tablero)
+    $srv = @($Tablero.Servidores); $n = $srv.Count
+    foreach ($g in @('UP TO DATE', 'Green'), @('PENDING', 'Cyan'), @('REBOOT', 'Yellow'), @('FAILED', 'Red'), @('REVIEW', 'Gray')) {
+        $c = @($srv | Where-Object { (Get-PGLed $_.Estado).Grupo -eq $g[0] }).Count
+        $cuenta = "$c/$n"
+        $largo = $script:AnchoRack - 14 - $cuenta.Length
+        # A counter that is not zero always shows at least one mark, and it is only full when it is all of them.
+        $k = if (-not $c) { 0 } elseif ($c -eq $n) { $largo } else { [math]::Min($largo - 1, [math]::Max(1, [int][math]::Floor($largo * $c / $n))) }
+        , @(($g[0].PadRight(11)), 'Gray', '[', $g[1], ('#' * $k), $g[1], ('-' * ($largo - $k)), 'DarkGray', '] ', $g[1], $cuenta, $g[1])
+    }
+}
+
+# Lines of the rack (as pieces) for that many rows. First what needs attention; what does not fit is counted in the last line.
+function Get-PGRack {
+    param($Tablero, [int]$Filas)
+    $orden = @{ FAILED = 0; SERVICES = 0; REBOOT = 1; WORKING = 2; VERIFY = 3; CONTINUE = 3; PENDING = 4; ROLLBACK = 5; 'NO ACCESS' = 6; REVIEW = 6; 'NO PATCH' = 6; VERIFIED = 7; OK = 7 }
+    $srv = @($Tablero.Servidores); $dentro = $script:AnchoRack - 2
+    $cab = $Filas - 1
+    if ($srv.Count -gt $cab) { $srv = @($srv | Sort-Object { $orden[[string]$_.Estado] }, Nombre) }
+    for ($i = 0; $i -lt $cab; $i++) {
+        if ($i -lt $srv.Count) {
+            $l = Get-PGLed $srv[$i].Estado
+            $n = [string]$srv[$i].Nombre; if ($n.Length -gt 12) { $n = $n.Substring(0, 11) + '~' }
+            [pscustomobject]@{ Parpadea = $l.Parpadea; Color = $l.Color; Led = $l.Led; Estado = ([string]$srv[$i].Estado -replace '^NO ACCESS$', 'NO DATA').PadRight($dentro - 24); Antes = @('|', 'Gray', '[::::]', 'DarkGray', (' ' + $n.PadRight(13)), 'White') }
+        }
+        elseif ($i -eq 0) { [pscustomobject]@{ Parpadea = $false; Led = ''; Estado = ''; Antes = @('|', 'Gray', '[    ]', 'DarkGray', ' no analysis yet: SCAN, 4'.PadRight($dentro - 6), 'Gray', '|', 'Gray') } }
+        else { [pscustomobject]@{ Parpadea = $false; Led = ''; Estado = ''; Antes = @('|', 'Gray', '[    ] ------'.PadRight($dentro), 'DarkGray', '|', 'Gray') } }
+    }
+    $pie = if ($srv.Count -gt $cab) { " +$($srv.Count - $cab) more: INSTALL, 8" } elseif ($Tablero.Analisis) { " last analysis: $($Tablero.Analisis)" } elseif ($srv.Count) { " last plan: $($srv.Count) server(s)" } else { '' }
+    [pscustomobject]@{ Parpadea = $false; Led = ''; Estado = ''; Antes = @('|', 'Gray', '[____]', 'DarkGray', $pie.PadRight($dentro - 6), 'Gray', '|', 'Gray') }
+}
+
+function Write-PGFilaRack {
+    param($Fila, [bool]$Encendido)
+    Write-Host '  ' -NoNewline
+    Write-PGTrozos $Fila.Antes
+    if ($Fila.Led) {
+        $led = if ($Fila.Parpadea -and -not $Encendido) { ' ' } else { $Fila.Led }
+        Write-PGTrozos @("($led) ", $Fila.Color, $Fila.Estado, $Fila.Color, '|', 'Gray')
+    }
+}
+
+# The PATCHGUARD logo. In a wide window the counters of the last plan go to its right.
 function Show-PGLogo {
-    param([string]$Subtitulo = '', $G)
+    param([string]$Subtitulo = '', $G, $Tablero)
     $texto = 'PATCHGUARD'
     $colores = 'Cyan', 'Cyan', 'Green', 'Green', 'DarkGreen'
     $anchoLogo = $texto.Length * 6 - 1
     $total = $script:Ancho + 2
+    $linea = if ($Tablero) { $script:AnchoTotal } else { $total }
     $sangria = ' ' * [math]::Max(0, [int](($total - $anchoLogo) / 2))
-    $div = ($G.Div * [math]::Ceiling($total / $G.Div.Length)).Substring(0, $total)
+    $div = ($G.Div * [math]::Ceiling($linea / $G.Div.Length)).Substring(0, $linea)
+    $cont = @(if ($Tablero) { Get-PGContadores $Tablero })
     Write-Host $div -ForegroundColor DarkCyan
 
     for ($r = 0; $r -lt 5; $r++) {
@@ -199,11 +290,13 @@ function Show-PGLogo {
             foreach ($p in $fila.ToCharArray()) { if ($p -eq '#') { $l += $G.Bloque } else { $l += ' ' } }
             $l += ' '
         }
-        Write-Host ($sangria + $l.TrimEnd()) -ForegroundColor $colores[$r]
+        Write-Host ($sangria + $l.TrimEnd()).PadRight($total) -NoNewline -ForegroundColor $colores[$r]
+        if ($r -lt $cont.Count) { Write-Host '  ' -NoNewline; Write-PGTrozos $cont[$r] }
+        Write-Host ''
     }
 
     # Signature, aligned to the right edge of the logo.
-    $firma = 'By Bre4ker - v1.0.1'
+    $firma = 'By Bre4ker - v1.1'
     Write-Host (($sangria + (' ' * ($anchoLogo - $firma.Length))) + $firma) -ForegroundColor Magenta
 
     if ($Subtitulo) {
@@ -231,15 +324,16 @@ function Get-PGDominio {
 }
 
 function Show-PGBarraEstado {
-    param([string]$Cliente, $G)
-    $max = $script:Ancho + 2
+    param([string]$Cliente, $G, $Tablero)
+    $max = if ($Tablero) { $script:AnchoTotal } else { $script:Ancho + 2 }
     $campos = [ordered]@{
-        User = $(if ($env:USERNAME) { $env:USERNAME } else { 'player' })
+        User = $(if ($env:USERNAME) { $env:USERNAME } else { 'user' })
         Domain = (Get-PGDominio)
+        Plan = $(if ($Tablero -and $Tablero.Plan) { [string]$Tablero.Plan } else { '' })
         Host  = $(if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { [Environment]::MachineName })
     }
     $fecha = '{0:dd/MM HH:mm}' -f (Get-Date)
-    $armar = { param($conFecha) $x = " 1UP: $($campos.User)   LEVEL: $($campos.Domain)   HOST: $($campos.Host) "; if ($conFecha) { $x += "  $fecha " }; $x }
+    $armar = { param($conFecha) $x = " USER $($campos.User)  |  DOMAIN $($campos.Domain)  |  HOST $($campos.Host)$(if ($campos.Plan) { "  |  PLAN $($campos.Plan)" }) "; if ($conFecha) { $x += "  $fecha " }; $x }
     $t = & $armar $true
     if ($t.Length -gt $max) { $t = & $armar $false }
     # If it still does not fit, the longest field is trimmed (with ~) until it does.
@@ -252,45 +346,29 @@ function Show-PGBarraEstado {
     Write-Host $t.PadRight($max) -ForegroundColor White -BackgroundColor DarkBlue
 }
 
+# Top or bottom edge of the menu frame, without ending the line (the rack may go to its right).
 function Write-PGBorde {
-    param([string]$Tipo, [string]$Titulo = '', $G)
-    switch ($Tipo) {
-        'Arriba' { $i = $G.TL; $f = $G.TR }
-        'Medio'  { $i = $G.ML; $f = $G.MR }
-        default  { $i = $G.BL; $f = $G.BR }
-    }
-    $relleno = $script:Ancho
+    param([string]$Titulo = '')
     if ($Titulo) {
         $rot = "[ $Titulo ]"
-        $izq = 2
-        $der = [math]::Max(0, $relleno - $izq - $rot.Length)
-        Write-Host $i -NoNewline -ForegroundColor Cyan
-        Write-Host ($G.H * $izq) -NoNewline -ForegroundColor Cyan
-        Write-Host $rot -NoNewline -ForegroundColor Yellow
-        Write-Host (($G.H * $der) + $f) -ForegroundColor Cyan
+        Write-PGTrozos @('+--', 'Green', $rot, 'Yellow', (('-' * [math]::Max(0, $script:Ancho - 2 - $rot.Length)) + '+'), 'Green')
     }
-    else { Write-Host ($i + ($G.H * $relleno) + $f) -ForegroundColor Cyan }
+    else { Write-PGTrozos @(('+' + ('-' * $script:Ancho) + '+'), 'Green') }
 }
 
+# One row of the menu, without ending the line. Without -Opcion, an empty row (the rack is taller than the menu).
 function Write-PGFilaMenu {
     param($Opcion, [bool]$Seleccionada, [bool]$Encendido, $G)
+    if (-not $Opcion) { Write-PGTrozos @(('|' + (' ' * $script:Ancho) + '|'), 'Green'); return }
     $cur = if ($Seleccionada -and $Encendido) { $G.Cursor } else { ' ' }
-    $prefijo = " $cur [$($Opcion.Clave)] "
-    $max = $script:Ancho - $prefijo.Length - 1
+    $max = $script:Ancho - 9
     $txt = [string]$Opcion.Texto
     if ($txt.Length -gt $max) { $txt = $txt.Substring(0, $max - 1) + '~' }
-    $resto = ($txt + (' ' * ($max - $txt.Length))) + ' '
-    Write-Host $G.V -NoNewline -ForegroundColor Cyan
-    if ($Seleccionada) {
-        Write-Host ($prefijo + $resto) -NoNewline -ForegroundColor Black -BackgroundColor Green
-    }
-    else {
-        $colClave = if ($Opcion.Peligro) { 'Red' } else { 'Yellow' }
-        Write-Host " $cur " -NoNewline -ForegroundColor Green
-        Write-Host "[$($Opcion.Clave)]" -NoNewline -ForegroundColor $colClave
-        Write-Host (' ' + $resto) -NoNewline -ForegroundColor Gray
-    }
-    Write-Host $G.V -ForegroundColor Cyan
+    $resto = '   ' + $txt.PadRight($max) + ' '
+    Write-Host '|' -NoNewline -ForegroundColor Green
+    if ($Seleccionada) { Write-Host (" $cur  $($Opcion.Clave)" + $resto) -NoNewline -ForegroundColor Black -BackgroundColor Green }
+    else { Write-PGTrozos @('    ', 'Gray', $Opcion.Clave, $(if ($Opcion.Peligro) { 'Red' } else { 'Yellow' }), $resto, 'Gray') }
+    Write-Host '|' -NoNewline -ForegroundColor Green
 }
 
 function Show-PGMenu {
@@ -305,7 +383,9 @@ function Show-PGMenu {
         [string]$Subtitulo = '',
         [string]$Cliente = '',
         [object[]]$Opciones,
-        $Interfaz
+        $Interfaz,
+        # State of the servers of the last plan (Get-PGTablero) for the rack; without it, or in a narrow window, only the menu is drawn.
+        $Tablero
     )
     if (-not $Interfaz) { $Interfaz = Get-PGInterfaz $null }
     $G = Get-PGGlifos $Interfaz.Estilo
@@ -314,20 +394,34 @@ function Show-PGMenu {
     $idx = 0
     if ($script:Ultimo.ContainsKey($Titulo)) { $idx = [math]::Min([int]$script:Ultimo[$Titulo], $Opciones.Count - 1) }
 
-    $dibujar = {
-        if ($interactivo) { Clear-Host } else { Write-Host '' }
-        Show-PGLogo -Subtitulo $Subtitulo -G $G
-        Show-PGBarraEstado -Cliente $Cliente -G $G
+    $cabe = $false
+    try { $cabe = $interactivo -and $Host.UI.RawUI.WindowSize.Width -gt $script:AnchoTotal } catch { }
+    if (-not $cabe) { $Tablero = $null }
+    # The rack is at least as tall as the menu; with few options it grows to show the servers (up to 14 rows).
+    $filas = $Opciones.Count
+    if ($Tablero) { $filas = [math]::Max($filas, [math]::Min(14, [math]::Max(4, @($Tablero.Servidores).Count + 1))) }
+    $rack = @(if ($Tablero) { Get-PGRack $Tablero $filas })
+
+    $fila = {
+        param([int]$Cual, [bool]$Sel, [bool]$Encendido)
+        Write-PGFilaMenu -Opcion $(if ($Cual -lt $Opciones.Count) { $Opciones[$Cual] }) -Seleccionada $Sel -Encendido $Encendido -G $G
+        if ($Tablero) { Write-PGFilaRack $rack[$Cual] $Encendido }
         Write-Host ''
-        Write-PGBorde -Tipo Arriba -Titulo $Titulo -G $G
     }
-    & $dibujar
-    for ($i = 0; $i -lt $Opciones.Count; $i++) { Write-PGFilaMenu -Opcion $Opciones[$i] -Seleccionada ($interactivo -and $i -eq $idx) -Encendido $true -G $G }
-    Write-PGBorde -Tipo Abajo -G $G
-    if ($interactivo) { Write-Host (" $($G.Flechas) MOVE    ENTER = SELECT    NUMBER = SHORTCUT    ESC = EXIT") -ForegroundColor DarkGray }
+    if ($interactivo) { Clear-Host } else { Write-Host '' }
+    Show-PGLogo -Subtitulo $Subtitulo -G $G -Tablero $Tablero
+    Show-PGBarraEstado -Cliente $Cliente -G $G -Tablero $Tablero
+    Write-PGBorde -Titulo $Titulo
+    if ($Tablero) { Write-PGTrozos @('  .==', 'Gray', '[ SERVER RACK ]', 'White', (('=' * ($script:AnchoRack - 19)) + '.'), 'Gray') }
+    Write-Host ''
+    for ($i = 0; $i -lt $filas; $i++) { & $fila $i ($interactivo -and $i -eq $idx) $true }
+    Write-PGBorde
+    if ($Tablero) { Write-PGTrozos @(("  '" + ('=' * ($script:AnchoRack - 2)) + "'"), 'Gray') }
+    Write-Host ''
+    if ($interactivo) { Write-Host ("  $($G.Flechas) move    ENTER select    KEY shortcut    ESC exit") -ForegroundColor DarkGray }
     # The first option row is computed once everything is drawn: if the window scrolled while drawing (menu taller than the
     # window), a row saved earlier would be stale and the repaint would land one or more rows too low (duplicated options).
-    $top = (Get-PGFila) - $Opciones.Count - 2
+    $top = (Get-PGFila) - $filas - 2
 
     if (-not $interactivo) {
         $r = Read-Host 'Option'
@@ -341,9 +435,19 @@ function Show-PGMenu {
         $pintar = {
             param([int]$Cual, [bool]$Sel)
             Set-PGCursor 0 ($top + $Cual)
-            Write-PGFilaMenu -Opcion $Opciones[$Cual] -Seleccionada $Sel -Encendido $estado.Encendido -G $G
+            & $fila $Cual $Sel $estado.Encendido
         }
-        $tick = { $estado.Encendido = -not $estado.Encendido; & $pintar $idx $true }
+        $luces = @(for ($i = 0; $i -lt $rack.Count; $i++) { if ($rack[$i].Parpadea) { $i } })
+        $tick = {
+            $estado.Encendido = -not $estado.Encendido
+            # Only the cursor and the LEDs that blink are repainted.
+            foreach ($q in $luces) {
+                Set-PGCursor ($script:Ancho + 4) ($top + $q)
+                $x = $rack[$q]; Write-PGTrozos $x.Antes
+                Write-PGTrozos @("($(if ($estado.Encendido) { $x.Led } else { ' ' })) ", $x.Color)
+            }
+            & $pintar $idx $true
+        }
         & $pintar $idx $true
         while ($null -eq $elegida) {
             $k = Get-PGTecla -Tick $tick
@@ -373,7 +477,7 @@ function Show-PGMenu {
         $script:Ultimo[$Titulo] = $idx
         Invoke-PGSonido $Interfaz 990 60
     }
-    finally { Set-PGCursor 0 ($top + $Opciones.Count + 3); Set-PGCursorVisible $true }
+    finally { Set-PGCursor 0 ($top + $filas + 3); Set-PGCursorVisible $true }
 
     # Clean screen for the chosen action, with its title on top.
     $op = @($Opciones | Where-Object { $_.Clave -eq $elegida })[0]
